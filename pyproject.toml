@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "argonmesh-proxy"
+version = "1.0.0"
+description = "Zero-dependency self-hosted runtime firewall proxy for MCP & A2A agents (SSRF, tool-poisoning, Hybrid PQC)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "ArgonMesh", email = "security@argonmesh.com" }]
+keywords = ["a2a", "mcp", "security", "firewall", "proxy", "pqc", "slh-dsa", "ed25519"]
+
+[project.scripts]
+argonmesh-proxy = "argonmesh_proxy.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["argonmesh_proxy*"]
