@@ -26,7 +26,8 @@ jobs:
       - name: Run unit & live proxy integration tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: pytest -q tests
+          PYTHONPATH: "."
+        run: python -m pytest -q tests
 
   publish-ghcr:
     needs: test
