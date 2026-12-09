@@ -44,6 +44,30 @@ curl -s -X POST http://127.0.0.1:8080/verify-payload \
   -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"text":"hello"}}'
 ```
 
+## Calling Gated `x402` Base USDC Endpoints (5-Line Client Snippets)
+
+ArgonMesh exposes live Base Mainnet (`eip155:8453`, `$0.02 USDC` per call) verification & attestation services via the open **`x402` Bazaar** (`https://a2a-live-node.khoap1220.workers.dev/x402/bazaar`):
+
+```python
+# Python (5 lines — stdlib only: discover x402 payment requirements, then pass signed X-PAYMENT)
+import json, urllib.request
+bazaar = json.loads(urllib.request.urlopen("https://a2a-live-node.khoap1220.workers.dev/x402/bazaar").read())
+endpoint = bazaar["items"][0]["resource"]  # e.g. /x402/signals/verify ($0.02 Base USDC)
+req = urllib.request.Request(endpoint, data=b'{"target":"https://argonmesh.com/.well-known/agent-card.json"}', headers={"Content-Type": "application/json", "X-PAYMENT": "<base64-x402-usdc-payload>"})
+print(urllib.request.urlopen(req).read().decode())
+```
+
+```typescript
+// TypeScript (5 lines — fetch + @coinbase/x402 or signed EIP-3009 USDC authorization)
+const bazaar = await fetch("https://a2a-live-node.khoap1220.workers.dev/x402/bazaar").then(r => r.json());
+const res = await fetch(bazaar.items[0].resource, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-PAYMENT": process.env.X402_SIGNED_PAYMENT! },
+  body: JSON.stringify({ target: "https://argonmesh.com/.well-known/agent-card.json" }),
+});
+console.log(await res.json());
+```
+
 ## Endpoints
 
 | Endpoint | Purpose |
