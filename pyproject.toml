@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "argonmesh-proxy"
-version = "1.0.0"
+version = "1.0.1"
 description = "Zero-dependency self-hosted runtime firewall proxy for MCP & A2A agents (SSRF, tool-poisoning, Hybrid PQC)."
 readme = "README.md"
 license = { text = "MIT" }

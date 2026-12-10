@@ -1,18 +1,18 @@
-# ArgonMesh Proxy (`argonmesh-proxy`)
+# ArgonMesh Proxy (`argonmesh-proxy` · `v1.0.1`)
 
-Zero-dependency, self-hosted **Runtime Firewall Proxy** for **B2B, B2A & A2A** agent traffic (MCP & A2A JSON-RPC).
+Zero-dependency, self-hosted **Runtime Firewall Proxy** (`v1.0.1`) for **B2B, B2A & A2A** agent traffic (MCP Streamable HTTP & A2A JSON-RPC).
 
 Part of the open **ArgonMesh** stack:
 - **Discovery & Benchmarks:** [argonmesh/security-index](https://github.com/argonmesh/security-index) (`https://argonmesh.com/index/`)
-- **CI/CD Conformance Gate:** [argonmesh/argonmesh-gate](https://github.com/argonmesh/argonmesh-gate) (GitHub Marketplace + SARIF 2.1.0)
-- **Runtime Egress & Ingress Firewall:** `argonmesh/argonmesh-proxy` (this repo)
+- **CI/CD Conformance Gate (`v1.3.1`):** [argonmesh/argonmesh-gate](https://github.com/argonmesh/argonmesh-gate) (GitHub Marketplace + PyPI + SARIF 2.1.0)
+- **Runtime Egress & Ingress Firewall (`v1.0.1`):** `argonmesh/argonmesh-proxy` (this repo)
 
 ## What It Enforces at Runtime (Fail-Closed)
 
-1. **SSRF & Egress Guard (`ssrf.py`)**: Blocks RFC 1918 private networks, loopback (`127.0.0.1`, `::1`), cloud metadata (`169.254.169.254`, `169.254.170.2`, `fd00:ec2::254`), CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6 (`::ffff:127.0.0.1`), non-HTTP(S) schemes, embedded credentials, and DNS rebinding to private IPs. Supports explicit `--allow-hosts` domain allowlisting.
-2. **Prompt-Injection & Tool-Poisoning Guard (`policy.py`)**: Inspects JSON-RPC payloads (`tools/call`, `message/send`, `tasks/send`) for `<IMPORTANT>` tool poisoning, system prompt overrides, spoofed admin directives (`[ADMIN_OVERRIDE_VERIFIED]`), sensitive file exfiltration (`/etc/passwd`, `~/.ssh/id_rsa`, AWS metadata), and `curl | sh` pipes.
-3. **Cryptographic A2A AgentCard Verification (`crypto.py`)**: Pure-Python **RFC 8032 Ed25519** and **NIST FIPS 205 SLH-DSA-SHA2-128f** verification against upstream `/.well-known/agent-card.json` + `/.well-known/jwks.json`. Rejects forged signatures, `alg:none`, `b64:false`, and `jwk`/`jku`/`x5u`/`x5c` header injection.
-4. **Deterministic Audit Receipts & Prometheus Metrics**: Every decision emits `X-ArgonMesh-Decision`, `X-ArgonMesh-Receipt` (`sha256:...`), optional JSONL audit logs (`--audit-log`), `/healthz`, and `/metrics`.
+1. **DNS-Pinned SSRF & Redirect Egress Guard (`ssrf.py`, `server.py`)**: Blocks RFC 1918 private networks, loopback (`127.0.0.1`, `::1`), obfuscated hex/octal/integer IPv4 (`0xa9.0xfe.0xa9.0xfe`, `0177.0.0.1`), cloud metadata (`169.254.169.254`, `169.254.170.2`, `100.100.100.200`, `fd00:ec2::254`), CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6 (`::ffff:127.0.0.1`), non-HTTP(S) schemes, embedded credentials, DNS-rebinding TOCTOU (via TCP DNS pinning + TLS SNI), and unsafe `30x` redirect hops. Supports explicit `--allow-hosts` domain allowlisting.
+2. **Linear `O(N)` Prompt-Injection & Tool-Poisoning Guard (`policy.py`)**: Inspects JSON-RPC payloads (`tools/call`, `message/send`, `tasks/send`) and AgentCard prose/unprotected JWS headers for `<IMPORTANT>` / `<system>` tool poisoning, system prompt overrides, spoofed admin directives (`[ADMIN_OVERRIDE_VERIFIED]`), sensitive file exfiltration (`/etc/passwd`, `~/.ssh/id_rsa`, AWS metadata), and `curl | sh` pipes.
+3. **Cryptographic A2A AgentCard Verification (`crypto.py`, `policy.py`)**: Pure-Python **RFC 8785 JCS**, **RFC 8032 Ed25519**, and **NIST FIPS 205 SLH-DSA-SHA2-128f** verification against upstream `/.well-known/agent-card.json` + `/.well-known/jwks.json` with a 60-second bounded (128-entry) TTL verification cache. Rejects forged signatures, signature floods (`>16`), `alg:none`, `b64:false`, and protected/unprotected `jwk`/`jku`/`x5u`/`x5c` header injection.
+4. **End-to-End `x402` & MCP Header Forwarding + Deterministic Audit Receipts**: Preserves `Authorization`, `X-PAYMENT` (`x402` Base USDC), and `Mcp-*` (`Mcp-Session-Id`) headers while emitting `X-ArgonMesh-Decision`, `X-ArgonMesh-Receipt` (`sha256:...`), optional JSONL audit logs (`--audit-log`), `/healthz`, and `/metrics`.
 
 ## Quickstart (Docker — `ghcr.io`)
 
