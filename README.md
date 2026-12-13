@@ -4,8 +4,28 @@ Zero-dependency, self-hosted **Runtime Firewall Proxy** (`v1.0.1`) for **B2B, B2
 
 Part of the open **ArgonMesh** stack:
 - **Discovery & Benchmarks:** [argonmesh/security-index](https://github.com/argonmesh/security-index) (`https://argonmesh.com/index/`)
-- **CI/CD Conformance Gate (`v1.3.1`):** [argonmesh/argonmesh-gate](https://github.com/argonmesh/argonmesh-gate) (GitHub Marketplace + PyPI + SARIF 2.1.0)
+- **CI/CD Conformance Gate (`v1.3.2`):** [argonmesh/argonmesh-gate](https://github.com/argonmesh/argonmesh-gate) (GitHub Marketplace + PyPI + SARIF 2.1.0)
 - **Runtime Egress & Ingress Firewall (`v1.0.1`):** `argonmesh/argonmesh-proxy` (this repo)
+
+## Live `x402` Base USDC Quickstart (5 Lines · Copy-Paste Runnable)
+
+Call the live ArgonMesh `x402 v2` attestation node on **Base Mainnet (`eip155:8453`, `$0.02 USDC` per call)** — returns the live `402` payment challenge if `X402_PAYMENT_SIGNATURE` is unset, or `200` + deterministic RFC 8785 JCS attestation report once signed:
+
+```python
+import os, requests
+ep = requests.get("https://a2a-live-node.khoap1220.workers.dev/x402/bazaar", timeout=15).json()["items"][0]["resource"]
+hdr = {"PAYMENT-SIGNATURE": os.environ["X402_PAYMENT_SIGNATURE"]} if os.getenv("X402_PAYMENT_SIGNATURE") else {}
+r = requests.post(ep, json={"targetUrl": "https://argonmesh.com/.well-known/agent-card.json"}, headers=hdr, timeout=15)
+print(r.status_code, r.json())
+```
+
+**1-Command Live Challenge Test (`HTTP 402` + Base USDC EIP-3009 requirements):**
+
+```bash
+curl -sS -i -X POST https://a2a-live-node.khoap1220.workers.dev/x402/audit -H "Content-Type: application/json" -d '{"targetUrl":"https://argonmesh.com/.well-known/agent-card.json"}'
+```
+
+> Full `x402 v2` Bazaar discovery: `https://a2a-live-node.khoap1220.workers.dev/x402/bazaar` (`network: eip155:8453`, `amount: 20000` = `$0.02 USDC`, header: `PAYMENT-SIGNATURE`).
 
 ## What It Enforces at Runtime (Fail-Closed)
 
@@ -42,30 +62,6 @@ curl -s -X POST http://127.0.0.1:8080/verify-payload \
   -H "Content-Type: application/json" \
   -H "X-ArgonMesh-Target: https://argonmesh.com/a2a" \
   -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"text":"hello"}}'
-```
-
-## Calling Gated `x402` Base USDC Endpoints (5-Line Client Snippets)
-
-ArgonMesh exposes live Base Mainnet (`eip155:8453`, `$0.02 USDC` per call) verification & attestation services via the open **`x402` Bazaar** (`https://a2a-live-node.khoap1220.workers.dev/x402/bazaar`):
-
-```python
-# Python (5 lines — stdlib only: discover x402 payment requirements, then pass signed X-PAYMENT)
-import json, urllib.request
-bazaar = json.loads(urllib.request.urlopen("https://a2a-live-node.khoap1220.workers.dev/x402/bazaar").read())
-endpoint = bazaar["items"][0]["resource"]  # e.g. /x402/signals/verify ($0.02 Base USDC)
-req = urllib.request.Request(endpoint, data=b'{"target":"https://argonmesh.com/.well-known/agent-card.json"}', headers={"Content-Type": "application/json", "X-PAYMENT": "<base64-x402-usdc-payload>"})
-print(urllib.request.urlopen(req).read().decode())
-```
-
-```typescript
-// TypeScript (5 lines — fetch + @coinbase/x402 or signed EIP-3009 USDC authorization)
-const bazaar = await fetch("https://a2a-live-node.khoap1220.workers.dev/x402/bazaar").then(r => r.json());
-const res = await fetch(bazaar.items[0].resource, {
-  method: "POST",
-  headers: { "Content-Type": "application/json", "X-PAYMENT": process.env.X402_SIGNED_PAYMENT! },
-  body: JSON.stringify({ target: "https://argonmesh.com/.well-known/agent-card.json" }),
-});
-console.log(await res.json());
 ```
 
 ## Endpoints
