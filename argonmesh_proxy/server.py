@@ -14,9 +14,10 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 from . import __version__
+from .mandate import MandateDecision, MandateFirewall, SpendReservation
 from .policy import PolicyConfig, PolicyDecision, evaluate_request, verify_agent_card_signatures
 from .ssrf import validate_egress_url_with_pin
 
@@ -42,6 +43,7 @@ _FORWARDED_REQ_EXACT_HEADERS = frozenset({
     "accept",
     "authorization",
     "x-payment",
+    "payment-signature",
     "last-event-id",
 })
 
@@ -63,6 +65,7 @@ class ProxyMetrics:
         self.ssrf_blocked_total = 0
         self.injection_blocked_total = 0
         self.signature_blocked_total = 0
+        self.mandate_blocked_total = 0
 
     def record(self, decision: PolicyDecision) -> None:
         with self._lock:
@@ -78,6 +81,12 @@ class ProxyMetrics:
                 elif decision.reason.startswith("SIGNATURE_") or decision.reason.startswith("AGENT_CARD_"):
                     self.signature_blocked_total += 1
 
+    def record_mandate_block(self) -> None:
+        with self._lock:
+            self.requests_total += 1
+            self.blocked_total += 1
+            self.mandate_blocked_total += 1
+
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return {
@@ -87,6 +96,7 @@ class ProxyMetrics:
                 "ssrf_blocked_total": self.ssrf_blocked_total,
                 "injection_blocked_total": self.injection_blocked_total,
                 "signature_blocked_total": self.signature_blocked_total,
+                "mandate_blocked_total": self.mandate_blocked_total,
             }
 
     def prometheus_text(self) -> str:
@@ -100,6 +110,7 @@ class ProxyMetrics:
             f"argonmesh_proxy_ssrf_blocked_total {s['ssrf_blocked_total']}",
             f"argonmesh_proxy_injection_blocked_total {s['injection_blocked_total']}",
             f"argonmesh_proxy_signature_blocked_total {s['signature_blocked_total']}",
+            f"argonmesh_proxy_mandate_blocked_total {s['mandate_blocked_total']}",
         ]
         return "\n".join(lines) + "\n"
 
@@ -305,8 +316,16 @@ class ArgonMeshProxyServer(ThreadingHTTPServer):
         audit_log_path: str | None = None,
         card_cache_ttl_sec: float = CARD_CACHE_TTL_SEC,
         card_cache_max_entries: int = CARD_CACHE_MAX_ENTRIES,
+        mandate_firewall: MandateFirewall | None = None,
+        trust_api_url: str | None = None,
+        allow_client_trust_header: bool = False,
     ) -> None:
         self.policy_config = config
+        self.mandate_firewall = mandate_firewall
+        self.trust_api_url = (trust_api_url or "").strip() or None
+        self.allow_client_trust_header = bool(allow_client_trust_header)
+        self._trust_cache_lock = threading.Lock()
+        self._trust_cache: OrderedDict[str, tuple[float, int]] = OrderedDict()
         self.metrics = ProxyMetrics()
         self.audit_log_path = Path(audit_log_path) if audit_log_path else None
         self._audit_lock = threading.Lock()
@@ -340,6 +359,47 @@ class ArgonMeshProxyServer(ThreadingHTTPServer):
             self._verified_card_cache.move_to_end(origin)
             while len(self._verified_card_cache) > self._card_cache_max:
                 self._verified_card_cache.popitem(last=False)
+
+    def resolve_server_trust_score(self, target_url: str) -> int | None:
+        """Fetch verified peer trust score from configured `trust_api_url` (never trusts client headers)."""
+        if not self.trust_api_url:
+            return None
+        parsed = urlsplit(target_url.strip())
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return None
+        now = time.monotonic()
+        with self._trust_cache_lock:
+            cached = self._trust_cache.get(host)
+            if cached is not None and now < cached[0]:
+                self._trust_cache.move_to_end(host)
+                return cached[1]
+
+        sep = "&" if "?" in self.trust_api_url else "?"
+        probe_url = f"{self.trust_api_url}{sep}domain={quote(host, safe='')}"
+        doc = _fetch_json_bounded(
+            probe_url,
+            config=PolicyConfig(
+                upstream_url="",
+                allow_private_upstream=self.policy_config.allow_private_upstream,
+                allow_hosts=(),
+                block_injections=False,
+                require_agent_card_sig=False,
+            ),
+            pinned_ips={},
+            timeout=5.0,
+        )
+        if not isinstance(doc, dict):
+            return None
+        score = doc.get("score")
+        if not isinstance(score, int) or isinstance(score, bool) or not (0 <= score <= 100):
+            return None
+        with self._trust_cache_lock:
+            self._trust_cache[host] = (now + self._card_cache_ttl, score)
+            self._trust_cache.move_to_end(host)
+            while len(self._trust_cache) > self._card_cache_max:
+                self._trust_cache.popitem(last=False)
+        return score
 
     def write_audit(self, method: str, target_url: str, decision: PolicyDecision) -> None:
         if not self.audit_log_path:
@@ -486,13 +546,68 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/mandate/status":
+            fw = self.server.mandate_firewall
+            self._send_json(
+                200,
+                {
+                    "configured": fw is not None,
+                    "status": fw.status_snapshot() if fw is not None else None,
+                },
+            )
+            return
         self._handle_proxy("GET")
 
     def do_POST(self) -> None:  # noqa: N802
         if self.path == "/verify-payload":
             self._handle_verify_only()
             return
+        if self.path == "/check-mandate":
+            self._handle_check_mandate()
+            return
         self._handle_proxy("POST")
+
+    def _handle_check_mandate(self) -> None:
+        body, status = self._read_body_bounded()
+        if body is None:
+            self._send_json(status, {"allowed": False, "reason": "INVALID_OR_OVERSIZED_BODY"})
+            return
+        fw = self.server.mandate_firewall
+        if fw is None:
+            self._send_json(200, {"allowed": True, "reason": "MANDATE_NOT_CONFIGURED"})
+            return
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:
+            self._send_json(400, {"allowed": False, "reason": "MANDATE_BODY_JSON_INVALID"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"allowed": False, "reason": "MANDATE_BODY_NOT_OBJECT"})
+            return
+
+        pay_hdr = self.headers.get("PAYMENT-SIGNATURE") or self.headers.get("X-PAYMENT") or str(payload.get("payment_header") or "")
+        if pay_hdr:
+            raw_ts = self.headers.get("X-ArgonMesh-Trust-Score", "").strip()
+            trust_val = int(raw_ts) if raw_ts.isdigit() else payload.get("trust_score")
+            md: MandateDecision = fw.evaluate_buyer_payment(
+                payment_header=pay_hdr,
+                target_url=str(payload.get("target_url") or self.headers.get("X-ArgonMesh-Target") or ""),
+                trust_score=trust_val if isinstance(trust_val, int) and not isinstance(trust_val, bool) else None,
+                commit_spend=bool(payload.get("commit_spend", False)),
+            )
+        else:
+            md = fw.evaluate_seller_action(payload)
+
+        if not md.allowed:
+            self.server.metrics.record_mandate_block()
+        self._send_json(
+            md.status_code,
+            md.to_dict(),
+            extra_headers={
+                "X-ArgonMesh-Decision": md.reason,
+                "X-ArgonMesh-Receipt": md.receipt_sha256,
+            },
+        )
 
     def _handle_verify_only(self) -> None:
         body, status = self._read_body_bounded()
@@ -528,7 +643,7 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
     def _copy_safe_upstream_headers(self, resp_headers: Any) -> None:
         for raw_k, raw_v in resp_headers.items():
             k_low = raw_k.lower()
-            if k_low.startswith(("mcp-", "x-payment", "x-a2a-")):
+            if k_low.startswith(("mcp-", "x-payment", "x-a2a-", "payment-")):
                 self.send_header(raw_k, raw_v)
 
     def _handle_proxy(self, method: str) -> None:
@@ -562,6 +677,37 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
             )
             return
 
+        # B2A2A2C Buyer Mandate Firewall check before forwarding x402 payment headers
+        fw = self.server.mandate_firewall
+        reservation: SpendReservation | None = None
+        pay_hdr = (self.headers.get("PAYMENT-SIGNATURE") or self.headers.get("X-PAYMENT") or "").strip()
+        if fw is not None and fw.buyer_policy is not None and pay_hdr:
+            trust_val: int | None = None
+            if fw.buyer_policy.min_trust_score > 0:
+                if self.server.trust_api_url:
+                    trust_val = self.server.resolve_server_trust_score(target_url)
+                elif self.server.allow_client_trust_header:
+                    raw_ts = self.headers.get("X-ArgonMesh-Trust-Score", "").strip()
+                    trust_val = int(raw_ts) if raw_ts.isdigit() else None
+            md = fw.evaluate_buyer_payment(
+                payment_header=pay_hdr,
+                target_url=target_url,
+                trust_score=trust_val,
+                commit_spend=True,
+            )
+            if not md.allowed:
+                self.server.metrics.record_mandate_block()
+                self._send_json(
+                    md.status_code,
+                    md.to_dict(),
+                    extra_headers={
+                        "X-ArgonMesh-Decision": md.reason,
+                        "X-ArgonMesh-Receipt": md.receipt_sha256,
+                    },
+                )
+                return
+            reservation = md.reservation
+
         fwd_headers = self._build_forward_headers(decision.receipt_sha256)
         opener = _build_confined_opener(cfg, pinned_ips)
         req = urllib.request.Request(
@@ -574,6 +720,8 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
             with opener.open(req, timeout=15) as resp:
                 resp_body = resp.read(cfg.max_body_bytes + 1)
                 if len(resp_body) > cfg.max_body_bytes:
+                    if fw is not None and reservation is not None:
+                        fw.release_reservation(reservation)
                     self._send_json(
                         502,
                         {
@@ -593,6 +741,8 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(resp_body)
         except _BlockedRedirectError as exc:
+            if fw is not None and reservation is not None:
+                fw.release_reservation(reservation)
             redir_decision = evaluate_request(
                 target_url=target_url,
                 payload_bytes=body,
@@ -608,6 +758,9 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
                 },
             )
         except urllib.error.HTTPError as exc:
+            # Roll back reserved spend when upstream rejects payment (402) or fails (5xx)
+            if fw is not None and reservation is not None and (exc.code == 402 or exc.code >= 500):
+                fw.release_reservation(reservation)
             err_body = exc.read(65536)
             self.send_response(exc.code)
             self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
@@ -618,4 +771,6 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(err_body)
         except Exception as exc:
+            if fw is not None and reservation is not None:
+                fw.release_reservation(reservation)
             self._send_json(502, {"allowed": True, "reason": "UPSTREAM_UNREACHABLE", "detail": str(exc)})

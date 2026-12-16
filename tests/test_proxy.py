@@ -60,8 +60,8 @@ def _build_signed_card(seed: bytes, kid: str = "ed25519-test-1", extra_fields: d
     return card, jwks
 
 
-def test_version_is_1_0_1() -> None:
-    assert __version__ == "1.0.1"
+def test_version_is_1_1_0() -> None:
+    assert __version__ == "1.1.0"
 
 
 @pytest.mark.parametrize(
