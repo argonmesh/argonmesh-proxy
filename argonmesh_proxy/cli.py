@@ -9,6 +9,7 @@ from . import __version__
 from .mandate import (
     BuyerMandatePolicy,
     MandateFirewall,
+    SellerCircuitBreaker,
     SellerMandatePolicy,
     load_mandate_policies_from_file,
 )
@@ -68,6 +69,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seller-min-price-minor", type=int, default=None, help="Seller hard default minimum unit price floor")
     p.add_argument("--seller-max-auto-refund-minor", type=int, default=None, help="Seller autonomous refund ceiling")
     p.add_argument("--seller-max-discount-bps", type=int, default=0, help="Seller max discount basis points (0..10000)")
+
+    # v1.2.0 Per-Seller Circuit Breaker / RPM, Cryptographic Quote-Lock & Auto-Notary flags
+    p.add_argument("--seller-max-rpm", type=int, default=0, help="Per-seller sliding-window RPM limit (0 = unlimited)")
+    p.add_argument("--circuit-failure-threshold", type=int, default=5, help="Consecutive 5xx/network failures before opening seller circuit")
+    p.add_argument("--circuit-cooldown-sec", type=float, default=30.0, help="Seconds before open seller circuit enters half-open recovery")
+    p.add_argument("--quote-jwks-file", default="", help="Path to trusted seller Ed25519 JWKS JSON file for X-ArgonMesh-Quote-Lock verification")
+    p.add_argument(
+        "--require-quote-lock",
+        action="store_true",
+        help="Fail-closed (HTTP 403 QUOTE_LOCK_REQUIRED) on x402 payment requests missing X-ArgonMesh-Quote-Lock",
+    )
+    p.add_argument(
+        "--notary-url",
+        default="",
+        help="Optional Proof-of-Fulfillment Notary endpoint URL (e.g. https://a2a-live-node.khoap1220.workers.dev/notary/receipt)",
+    )
+    p.add_argument(
+        "--buyer-agent-id",
+        default="argonmesh-proxy",
+        help="Buyer agent identifier included in auto-notarized argonmesh.fulfillment-receipt/1 payloads (default: argonmesh-proxy)",
+    )
     return p
 
 
@@ -116,17 +138,28 @@ def main(argv: list[str] | None = None) -> int:
         max_body_bytes=int(args.max_body_bytes),
     )
     fw = build_mandate_firewall_from_args(args)
+    cb = SellerCircuitBreaker(
+        max_rpm=int(args.seller_max_rpm),
+        failure_threshold=int(args.circuit_failure_threshold),
+        cooldown_sec=float(args.circuit_cooldown_sec),
+    )
     srv = ArgonMeshProxyServer(
         (args.host, args.port),
         cfg,
         audit_log_path=args.audit_log or None,
         mandate_firewall=fw,
         trust_api_url=(args.trust_api_url or None),
+        circuit_breaker=cb,
+        quote_jwks_file=(args.quote_jwks_file or None),
+        require_quote_lock=bool(args.require_quote_lock),
+        notary_url=(args.notary_url or None),
+        buyer_agent_id=str(args.buyer_agent_id or "argonmesh-proxy"),
     )
     print(
         f"argonmesh-proxy v{__version__} listening on http://{args.host}:{args.port} "
         f"(require_agent_card={cfg.require_agent_card_sig}, block_injections={cfg.block_injections}, "
-        f"mandate_firewall={fw is not None})",
+        f"mandate_firewall={fw is not None}, require_quote_lock={srv.require_quote_lock}, "
+        f"auto_notary={srv.notary_url is not None})",
         file=sys.stderr,
         flush=True,
     )

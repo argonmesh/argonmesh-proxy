@@ -22,20 +22,80 @@ and Seller Agent endpoints without taking custody of funds:
 from __future__ import annotations
 
 import base64
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from typing import Any
+from urllib.parse import urlsplit
 
-from .policy import jcs_canonicalize
+from .crypto import ed25519_verify, jcs_canonicalize
+
+QUOTE_LOCK_SCHEMA = "argonmesh.quote-lock/1"
+_FORBIDDEN_QUOTE_JWS_HEADERS = frozenset({"jwk", "jku", "x5u", "x5c", "crit"})
+_FORBIDDEN_QUOTE_UNPROTECTED_HEADERS = _FORBIDDEN_QUOTE_JWS_HEADERS.union({"alg", "b64"})
+_MAX_QUOTE_JWKS_KEYS = 32
 
 
 def _is_nonneg_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_pos_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(segment: str) -> bytes | None:
+    if not isinstance(segment, str) or not segment or any(ch.isspace() for ch in segment):
+        return None
+    pad = "=" * ((-len(segment)) % 4)
+    try:
+        return base64.urlsafe_b64decode((segment + pad).encode("ascii"))
+    except Exception:
+        return None
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _normalize_seller_key(host_or_url: str) -> str:
+    raw = (host_or_url or "").strip()
+    if not raw:
+        return "unknown"
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if host and port and port not in (80, 443):
+            return f"{host}:{port}"
+        return host or raw.lower()
+    return raw.lower().rstrip(".")
 
 
 def _parse_int_amount(raw: Any) -> int | None:
@@ -625,3 +685,423 @@ class MandateFirewall:
             )
 
         return _deny("SELLER_ACTION_UNKNOWN", f"Unsupported seller mandate action: {action!r}")
+
+
+# ─── Per-Seller Sliding-Window RPM Limiter & Circuit Breaker (v1.2.0) ────────
+
+
+@dataclass(frozen=True)
+class SellerCircuitDecision:
+    """Result of evaluating per-seller RPM limit and circuit-breaker state."""
+
+    allowed: bool
+    status_code: int
+    reason: str
+    detail: str
+    seller_host: str
+    state: str  # "CLOSED" | "OPEN" | "HALF_OPEN"
+    retry_after_sec: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "allowed": self.allowed,
+            "status_code": self.status_code,
+            "reason": self.reason,
+            "detail": self.detail,
+            "seller_host": self.seller_host,
+            "state": self.state,
+        }
+        if self.retry_after_sec > 0.0:
+            out["retry_after_sec"] = round(self.retry_after_sec, 3)
+        return out
+
+
+@dataclass
+class _SellerCircuitState:
+    timestamps: deque[float] = field(default_factory=deque)
+    consecutive_failures: int = 0
+    state: str = "CLOSED"
+    opened_at: float | None = None
+    half_open_in_flight: bool = False
+    success_count: int = 0
+    failure_count: int = 0
+    circuit_blocked_count: int = 0
+    rate_limited_count: int = 0
+
+
+class SellerCircuitBreaker:
+    """Thread-safe per-seller sliding-window RPM limiter and failure-streak circuit breaker."""
+
+    def __init__(
+        self,
+        *,
+        max_rpm: int = 0,
+        failure_threshold: int = 5,
+        cooldown_sec: float = 30.0,
+        window_sec: float = 60.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        if not _is_nonneg_int(max_rpm):
+            raise ValueError("max_rpm must be a non-negative integer")
+        if not _is_nonneg_int(failure_threshold):
+            raise ValueError("failure_threshold must be a non-negative integer")
+        if isinstance(cooldown_sec, bool) or not isinstance(cooldown_sec, (int, float)) or not math.isfinite(cooldown_sec) or cooldown_sec < 0:
+            raise ValueError("cooldown_sec must be a finite non-negative number")
+        if isinstance(window_sec, bool) or not isinstance(window_sec, (int, float)) or not math.isfinite(window_sec) or window_sec <= 0:
+            raise ValueError("window_sec must be a finite positive number")
+
+        self.max_rpm = int(max_rpm)
+        self.failure_threshold = int(failure_threshold)
+        self.cooldown_sec = float(cooldown_sec)
+        self.window_sec = float(window_sec)
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._sellers: dict[str, _SellerCircuitState] = {}
+        self._circuit_blocked_total = 0
+        self._rate_limited_total = 0
+
+    def allow_request(self, seller_host: str, *, now: float | None = None) -> SellerCircuitDecision:
+        """Check circuit state and sliding-window RPM limit before forwarding to a seller host."""
+        key = _normalize_seller_key(seller_host)
+        ts = float(now) if now is not None else self._clock()
+        with self._lock:
+            st = self._sellers.setdefault(key, _SellerCircuitState())
+
+            if st.state == "OPEN":
+                opened_at = st.opened_at if st.opened_at is not None else ts
+                elapsed = ts - opened_at
+                if elapsed < self.cooldown_sec:
+                    remaining = max(0.0, self.cooldown_sec - elapsed)
+                    st.circuit_blocked_count += 1
+                    self._circuit_blocked_total += 1
+                    return SellerCircuitDecision(
+                        allowed=False,
+                        status_code=503,
+                        reason="SELLER_CIRCUIT_OPEN",
+                        detail=f"Seller '{key}' circuit open after {st.consecutive_failures} consecutive failures; retry in {remaining:.1f}s",
+                        seller_host=key,
+                        state="OPEN",
+                        retry_after_sec=remaining,
+                    )
+                st.state = "HALF_OPEN"
+                st.half_open_in_flight = False
+
+            if st.state == "HALF_OPEN" and st.half_open_in_flight:
+                st.circuit_blocked_count += 1
+                self._circuit_blocked_total += 1
+                return SellerCircuitDecision(
+                    allowed=False,
+                    status_code=503,
+                    reason="SELLER_CIRCUIT_OPEN",
+                    detail=f"Seller '{key}' half-open recovery probe already in flight",
+                    seller_host=key,
+                    state="HALF_OPEN",
+                    retry_after_sec=1.0,
+                )
+
+            if self.max_rpm > 0:
+                cutoff = ts - self.window_sec
+                while st.timestamps and st.timestamps[0] <= cutoff:
+                    st.timestamps.popleft()
+                if len(st.timestamps) >= self.max_rpm:
+                    retry_after = max(0.0, self.window_sec - (ts - st.timestamps[0]))
+                    st.rate_limited_count += 1
+                    self._rate_limited_total += 1
+                    return SellerCircuitDecision(
+                        allowed=False,
+                        status_code=429,
+                        reason="SELLER_RATE_LIMITED",
+                        detail=f"Seller '{key}' exceeded sliding-window limit ({self.max_rpm} req/{int(self.window_sec)}s)",
+                        seller_host=key,
+                        state=st.state,
+                        retry_after_sec=retry_after,
+                    )
+                st.timestamps.append(ts)
+
+            if st.state == "HALF_OPEN":
+                st.half_open_in_flight = True
+
+            return SellerCircuitDecision(
+                allowed=True,
+                status_code=200,
+                reason="ALLOW_SELLER_CIRCUIT",
+                detail=f"Seller '{key}' allowed ({st.state})",
+                seller_host=key,
+                state=st.state,
+            )
+
+    def record_success(self, seller_host: str, *, now: float | None = None) -> None:
+        """Reset failure streak and close circuit after a healthy upstream seller response."""
+        del now
+        key = _normalize_seller_key(seller_host)
+        with self._lock:
+            st = self._sellers.setdefault(key, _SellerCircuitState())
+            st.consecutive_failures = 0
+            st.state = "CLOSED"
+            st.opened_at = None
+            st.half_open_in_flight = False
+            st.success_count += 1
+
+    def record_failure(self, seller_host: str, *, now: float | None = None) -> str:
+        """Increment failure streak on upstream 5xx / network error; trip circuit at threshold."""
+        key = _normalize_seller_key(seller_host)
+        ts = float(now) if now is not None else self._clock()
+        with self._lock:
+            st = self._sellers.setdefault(key, _SellerCircuitState())
+            st.consecutive_failures += 1
+            st.failure_count += 1
+            if st.state == "HALF_OPEN" or (self.failure_threshold > 0 and st.consecutive_failures >= self.failure_threshold):
+                st.state = "OPEN"
+                st.opened_at = ts
+                st.half_open_in_flight = False
+            return st.state
+
+    def status_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+        """Return a JSON-serializable operational snapshot of all tracked seller circuits."""
+        ts = float(now) if now is not None else self._clock()
+        cutoff = ts - self.window_sec
+        with self._lock:
+            sellers_out: dict[str, dict[str, Any]] = {}
+            for key, st in self._sellers.items():
+                while st.timestamps and st.timestamps[0] <= cutoff:
+                    st.timestamps.popleft()
+                effective_state = st.state
+                cooldown_rem = 0.0
+                if st.state == "OPEN" and st.opened_at is not None:
+                    elapsed = ts - st.opened_at
+                    if elapsed >= self.cooldown_sec:
+                        effective_state = "HALF_OPEN"
+                    else:
+                        cooldown_rem = max(0.0, self.cooldown_sec - elapsed)
+                sellers_out[key] = {
+                    "state": effective_state,
+                    "consecutive_failures": st.consecutive_failures,
+                    "rpm_in_window": len(st.timestamps),
+                    "success_count": st.success_count,
+                    "failure_count": st.failure_count,
+                    "circuit_blocked_count": st.circuit_blocked_count,
+                    "rate_limited_count": st.rate_limited_count,
+                    "cooldown_remaining_sec": round(cooldown_rem, 3),
+                }
+            return {
+                "max_rpm": self.max_rpm,
+                "failure_threshold": self.failure_threshold,
+                "cooldown_sec": self.cooldown_sec,
+                "circuit_blocked_total": self._circuit_blocked_total,
+                "rate_limited_total": self._rate_limited_total,
+                "sellers": sellers_out,
+            }
+
+
+# ─── Cryptographic Seller Quote-Lock Verification (v1.2.0) ───────────────────
+
+
+def parse_quote_lock_header(raw_header: str) -> tuple[dict[str, Any] | None, str]:
+    """Decode a base64url-encoded JSON `X-ArgonMesh-Quote-Lock` header (bounded <= 32 KiB)."""
+    text = (raw_header or "").strip()
+    if not text:
+        return None, "QUOTE_LOCK_REQUIRED"
+    if len(text) > 32_768:
+        return None, "QUOTE_LOCK_MALFORMED"
+    raw_bytes = _b64url_decode(text)
+    if raw_bytes is None:
+        return None, "QUOTE_LOCK_MALFORMED"
+    try:
+        obj = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        return None, "QUOTE_LOCK_MALFORMED"
+    if not isinstance(obj, dict):
+        return None, "QUOTE_LOCK_MALFORMED"
+    return obj, "OK"
+
+
+def _resolve_ed25519_pubkey(jwks_doc: dict[str, Any] | None, kid: str) -> bytes | None:
+    if not isinstance(jwks_doc, dict):
+        return None
+    keys = jwks_doc.get("keys")
+    if not isinstance(keys, list) or not keys or len(keys) > _MAX_QUOTE_JWKS_KEYS:
+        return None
+    for key in keys:
+        if not isinstance(key, dict):
+            continue
+        if key.get("kid") != kid:
+            continue
+        if key.get("kty") != "OKP" or key.get("crv") != "Ed25519":
+            continue
+        jwk_alg = key.get("alg")
+        if jwk_alg is not None and jwk_alg != "EdDSA":
+            continue
+        pub_bytes = _b64url_decode(str(key.get("x") or ""))
+        if pub_bytes is not None and len(pub_bytes) == 32:
+            return pub_bytes
+    return None
+
+
+def verify_quote_lock_envelope(
+    quote_doc: dict[str, Any],
+    jwks_doc: dict[str, Any] | None,
+    *,
+    max_spend_minor: int | None = None,
+    spend_minor: int | None = None,
+    now_utc: datetime | None = None,
+) -> MandateDecision:
+    """Fail-closed Ed25519 + RFC 8785 JCS verification of a Seller Quote-Lock envelope.
+
+    Strictly enforces (CWE-347 & SPEC_CLASS_09):
+      - Rejects inline key injection headers (`jwk`, `jku`, `x5u`, `x5c`, `crit`), `b64=false`,
+        unprotected header injection, and any `alg != "EdDSA"`.
+      - Cryptographically verifies detached Ed25519 JWS over RFC 8785 JCS canonical unsigned payload
+        against `jwks_doc` (`kid` lookup).
+      - Rejects missing/malformed/expired `expires_at_utc` (`QUOTE_LOCK_EXPIRED`).
+      - Rejects non-integer/bool/float/negative `total_price_minor` (`QUOTE_LOCK_PRICE_INVALID`).
+      - Rejects buyer spend exceeding signed `total_price_minor` (`QUOTE_LOCK_PRICE_EXCEEDED`).
+    """
+
+    def _deny(reason: str, detail: str, amount: int | None = None) -> MandateDecision:
+        return MandateDecision(
+            allowed=False,
+            direction="BUYER_A2_C",
+            status_code=403,
+            reason=reason,
+            detail=detail,
+            amount_minor=amount,
+            receipt_sha256=_decision_digest({
+                "dir": "BUYER_A2_C",
+                "check": "QUOTE_LOCK",
+                "reason": reason,
+                "amount": amount,
+            }),
+        )
+
+    if not isinstance(quote_doc, dict):
+        return _deny("QUOTE_LOCK_MALFORMED", "Quote-lock envelope must be a JSON object")
+
+    schema = quote_doc.get("schema")
+    if schema is not None and schema != QUOTE_LOCK_SCHEMA:
+        return _deny("QUOTE_LOCK_MALFORMED", f"Unsupported quote-lock schema: {schema!r}")
+
+    sig_obj = quote_doc.get("signature")
+    if not isinstance(sig_obj, dict):
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", "Missing detached signature object")
+
+    if "header" in sig_obj:
+        unprot = sig_obj.get("header")
+        if not isinstance(unprot, dict):
+            return _deny("QUOTE_LOCK_SIGNATURE_INVALID", "Unprotected JWS header must be an object")
+        bad_unprot = sorted(_FORBIDDEN_QUOTE_UNPROTECTED_HEADERS.intersection(unprot.keys()))
+        if bad_unprot:
+            return _deny("QUOTE_LOCK_SIGNATURE_INVALID", f"Forbidden unprotected JWS header: {bad_unprot[0]}")
+
+    protected_b64 = sig_obj.get("protected")
+    sig_b64 = sig_obj.get("signature")
+    if not isinstance(protected_b64, str) or not isinstance(sig_b64, str) or not protected_b64 or not sig_b64:
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", "Missing protected header or signature bytes")
+
+    protected_raw = _b64url_decode(protected_b64)
+    if protected_raw is None:
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", "Invalid base64url in protected JWS header")
+    try:
+        header = json.loads(protected_raw.decode("utf-8"))
+    except Exception:
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", "Invalid JSON in protected JWS header")
+    if not isinstance(header, dict):
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", "Protected JWS header must be a JSON object")
+
+    forbidden = sorted(_FORBIDDEN_QUOTE_JWS_HEADERS.intersection(header.keys()))
+    if forbidden:
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", f"Forbidden inline JWS header parameter: {','.join(forbidden)}")
+
+    if header.get("b64") is False:
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", "Unencoded JWS payload (b64=false) is forbidden")
+
+    if header.get("alg") != "EdDSA":
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", f"Disallowed JWS algorithm: {header.get('alg')!r} (must be 'EdDSA')")
+
+    typ = header.get("typ")
+    if typ is not None and typ != QUOTE_LOCK_SCHEMA:
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", f"Mismatched JWS typ header: {typ!r}")
+
+    kid = header.get("kid")
+    if not isinstance(kid, str) or not kid.strip():
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", "Missing key id (kid) in protected JWS header")
+
+    sig_bytes = _b64url_decode(sig_b64)
+    if sig_bytes is None or len(sig_bytes) != 64:
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", "Invalid Ed25519 signature length (expected 64 bytes)")
+
+    pub_bytes = _resolve_ed25519_pubkey(jwks_doc, kid.strip())
+    if pub_bytes is None:
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", f"Trusted Ed25519 key not found in JWKS for kid={kid!r}")
+
+    unsigned_doc = {k: v for k, v in quote_doc.items() if k != "signature"}
+    try:
+        canonical_payload = jcs_canonicalize(unsigned_doc)
+    except Exception as exc:
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", f"JCS canonicalization failed: {exc}")
+
+    payload_b64 = _b64url_encode(canonical_payload)
+    signing_input = f"{protected_b64}.{payload_b64}".encode("ascii")
+    if not ed25519_verify(pub_bytes, signing_input, sig_bytes):
+        return _deny("QUOTE_LOCK_SIGNATURE_INVALID", f"Ed25519 signature verification failed for kid={kid!r}")
+
+    # Signature verified; enforce TTL expiration fail-closed
+    expires_dt = _parse_iso_utc(quote_doc.get("expires_at_utc"))
+    if expires_dt is None:
+        return _deny("QUOTE_LOCK_EXPIRED", "Missing or non-UTC ISO-8601 expires_at_utc")
+    issued_raw = quote_doc.get("issued_at_utc")
+    if issued_raw is not None:
+        issued_dt = _parse_iso_utc(issued_raw)
+        if issued_dt is None or expires_dt <= issued_dt:
+            return _deny("QUOTE_LOCK_EXPIRED", "Invalid issued_at_utc or expires_at_utc <= issued_at_utc")
+    check_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if check_now >= expires_dt:
+        return _deny(
+            "QUOTE_LOCK_EXPIRED",
+            f"Quote-lock expired at {expires_dt.strftime('%Y-%m-%dT%H:%M:%SZ')} (now={check_now.strftime('%Y-%m-%dT%H:%M:%SZ')})",
+        )
+
+    # Enforce SPEC_CLASS_09 pure non-negative integer monetary pricing
+    total_price_minor = quote_doc.get("total_price_minor")
+    if not _is_nonneg_int(total_price_minor):
+        return _deny("QUOTE_LOCK_PRICE_INVALID", "total_price_minor must be a non-negative integer (SPEC_CLASS_09)")
+    total_int = int(total_price_minor)
+
+    if "quantity" in quote_doc or "unit_price_minor" in quote_doc:
+        qty = quote_doc.get("quantity")
+        unit = quote_doc.get("unit_price_minor")
+        if not _is_pos_int(qty) or not _is_nonneg_int(unit):
+            return _deny("QUOTE_LOCK_PRICE_INVALID", "quantity and unit_price_minor must be valid integers (SPEC_CLASS_09)")
+        if int(qty) * int(unit) != total_int:
+            return _deny(
+                "QUOTE_LOCK_PRICE_INVALID",
+                f"total_price_minor ({total_int}) != quantity ({qty}) * unit_price_minor ({unit})",
+                amount=total_int,
+            )
+
+    effective_spend = spend_minor if spend_minor is not None else max_spend_minor
+    if effective_spend is not None:
+        if not _is_nonneg_int(effective_spend):
+            return _deny("QUOTE_LOCK_PRICE_INVALID", "spend_minor must be a non-negative integer (SPEC_CLASS_09)")
+        if int(effective_spend) > total_int:
+            return _deny(
+                "QUOTE_LOCK_PRICE_EXCEEDED",
+                f"Payment spend {effective_spend} exceeds signed quote total_price_minor {total_int}",
+                amount=int(effective_spend),
+            )
+
+    quote_id = str(quote_doc.get("quote_id") or "").strip()
+    return MandateDecision(
+        allowed=True,
+        direction="BUYER_A2_C",
+        status_code=200,
+        reason="ALLOW_QUOTE_LOCK",
+        detail=f"Verified Ed25519 quote-lock (kid={kid.strip()}, total_price_minor={total_int})",
+        amount_minor=total_int,
+        receipt_sha256=_decision_digest({
+            "dir": "BUYER_A2_C",
+            "check": "QUOTE_LOCK",
+            "quote_id": quote_id,
+            "kid": kid.strip(),
+            "total_price_minor": total_int,
+        }),
+    )

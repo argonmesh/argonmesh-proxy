@@ -1,15 +1,105 @@
-"""Zero-dependency pure-Python RFC 8032 Ed25519 & NIST FIPS 205 SLH-DSA-SHA2-128f verification.
+"""Zero-dependency pure-Python RFC 8785 JCS, RFC 8032 Ed25519 & NIST FIPS 205 SLH-DSA-SHA2-128f.
 
-Provides real cryptographic signature verification (remediating CWE-347) using only
-the Python 3.10+ standard library (`hashlib`, `hmac`) with zero third-party dependencies.
+Provides real cryptographic signature verification (remediating CWE-347) and strict
+RFC 8785 JSON Canonicalization Scheme (JCS) serialization using only the Python 3.10+
+standard library (`hashlib`, `hmac`, `json`, `math`) with zero third-party dependencies.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-from collections.abc import Sequence
+import json
+import math
 from typing import Any
+
+# ─── 0. RFC 8785 JSON Canonicalization Scheme (JCS) ──────────────────────────
+
+MAX_JSON_DEPTH = 64
+
+
+def _utf16_sort_key(text: str) -> bytes:
+    return text.encode("utf-16-be")
+
+
+def _format_jcs_number(value: int | float) -> str:
+    """Format JSON numbers strictly according to RFC 8785 §3.2.2.3 (ECMAScript 6 Number.toString)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if not math.isfinite(value):
+        raise ValueError("RFC 8785 JCS forbids NaN or Infinity numbers")
+    if value == 0.0:
+        return "0"
+
+    sign = "-" if value < 0.0 else ""
+    rep = repr(abs(value)).lower()
+    if "e" in rep:
+        mant_str, exp_str = rep.split("e", 1)
+        raw_exp = int(exp_str)
+    else:
+        mant_str, raw_exp = rep, 0
+
+    if "." in mant_str:
+        int_part, frac_part = mant_str.split(".", 1)
+        raw_digits = int_part + frac_part
+        raw_exp -= len(frac_part)
+    else:
+        raw_digits = mant_str
+
+    digits = raw_digits.lstrip("0")
+    if not digits:
+        return "0"
+    stripped = digits.rstrip("0")
+    raw_exp += len(digits) - len(stripped)
+    digits = stripped
+
+    k = len(digits)
+    n = raw_exp + k
+
+    if k <= n <= 21:
+        body = digits + ("0" * (n - k))
+    elif 0 < n <= 21:
+        body = digits[:n] + "." + digits[n:]
+    elif -6 < n <= 0:
+        body = "0." + ("0" * (-n)) + digits
+    else:
+        exp_val = n - 1
+        exp_sign = "+" if exp_val >= 0 else "-"
+        mant = digits if k == 1 else (digits[0] + "." + digits[1:])
+        body = f"{mant}e{exp_sign}{abs(exp_val)}"
+
+    return sign + body
+
+
+def _jcs_str(value: Any, _depth: int = 0) -> str:
+    if _depth > MAX_JSON_DEPTH:
+        raise ValueError("Maximum JSON nesting depth exceeded")
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _format_jcs_number(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_str(item, _depth + 1) for item in value) + "]"
+    if isinstance(value, dict):
+        ordered_keys = sorted((str(k) for k in value.keys()), key=_utf16_sort_key)
+        members = [
+            f"{json.dumps(k, ensure_ascii=False, separators=(',', ':'))}:{_jcs_str(value[k], _depth + 1)}"
+            for k in ordered_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise TypeError(f"Unsupported JSON type for RFC 8785 JCS: {type(value)!r}")
+
+
+def jcs_canonicalize(obj: Any) -> bytes:
+    """Serialize JSON value strictly according to RFC 8785 (JCS)."""
+    return _jcs_str(obj, 0).encode("utf-8")
+
 
 # ─── 1. RFC 8032 Ed25519 (Pure Python Stdlib) ────────────────────────────────
 

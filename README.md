@@ -1,13 +1,13 @@
-# ArgonMesh Proxy (`argonmesh-proxy` · `v1.1.0`)
+# ArgonMesh Proxy (`argonmesh-proxy` · `v1.2.0`)
 
-Zero-dependency, self-hosted **Runtime Firewall Proxy & Two-Way Mandate Guard** (`v1.1.0`) for **B2A2A2C, B2B, B2A & A2A** agent traffic (MCP Streamable HTTP, A2A JSON-RPC & `x402 v2`).
+Zero-dependency, self-hosted **Runtime Firewall Proxy & Two-Way Mandate Guard** (`v1.2.0`) for **B2A2A2C, B2B, B2A & A2A** agent traffic (MCP Streamable HTTP, A2A JSON-RPC & `x402 v2`).
 
 Part of the open, non-custodial **ArgonMesh** stack:
 - **Discovery & Benchmarks:** [argonmesh/security-index](https://github.com/argonmesh/security-index) (`https://argonmesh.com/index/`)
 - **CI/CD Conformance Gate & Signed Receipts (`v1.4.0`):** [argonmesh/argonmesh-gate](https://github.com/argonmesh/argonmesh-gate) (GitHub Marketplace + PyPI + SARIF 2.1.0)
-- **Runtime Egress, Ingress & Two-Way Mandate Firewall (`v1.1.0`):** `argonmesh/argonmesh-proxy` (this repo)
+- **Runtime Egress, Ingress & Two-Way Mandate Firewall (`v1.2.0`):** `argonmesh/argonmesh-proxy` (this repo)
 
-## 3-Minute Drop-In Demo: Lock Your `x402` Buyer Agent & Protect Your Seller Agent (`v1.1.0`)
+## 3-Minute Drop-In Demo: Lock Your `x402` Buyer Agent & Protect Your Seller Agent (`v1.2.0`)
 
 Run the zero-dependency runnable demo in [`examples/x402_mandate_demo.py`](examples/x402_mandate_demo.py) to observe **4 live scenarios** on localhost:
 1. Approved `x402` payment (`$0.02` USDC) forwarded safely under buyer budget & nonce lock
@@ -19,7 +19,7 @@ Run the zero-dependency runnable demo in [`examples/x402_mandate_demo.py`](examp
 python -B examples/x402_mandate_demo.py
 ```
 
-### Start Proxy with Persistent SQLite WAL Mandate Caps & Server-Side Trust Lookup
+### Start Proxy with Persistent SQLite WAL Mandate Caps, Quote-Lock, Circuit Breaker & Auto-Notary
 
 ```bash
 python -m argonmesh_proxy \
@@ -32,6 +32,13 @@ python -m argonmesh_proxy \
   --allowed-networks eip155:8453,eip155:84532 \
   --min-trust-score 70 \
   --trust-api-url https://a2a-live-node.khoap1220.workers.dev/trust/score \
+  --seller-max-rpm 60 \
+  --circuit-failure-threshold 5 \
+  --circuit-cooldown-sec 30 \
+  --quote-jwks-file ./seller-jwks.json \
+  --require-quote-lock \
+  --notary-url https://a2a-live-node.khoap1220.workers.dev/notary/receipt \
+  --buyer-agent-id argonmesh-proxy \
   --mandate-state-db ./mandate-state.sqlite \
   --audit-log ./audit.jsonl
 ```
@@ -63,10 +70,13 @@ curl -sS -i -X POST https://a2a-live-node.khoap1220.workers.dev/x402/audit -H "C
 1. **DNS-Pinned SSRF & Redirect Egress Guard (`ssrf.py`, `server.py`)**: Blocks RFC 1918 private networks, loopback (`127.0.0.1`, `::1`), obfuscated hex/octal/integer IPv4 (`0xa9.0xfe.0xa9.0xfe`, `0177.0.0.1`), cloud metadata (`169.254.169.254`, `169.254.170.2`, `100.100.100.200`, `fd00:ec2::254`), CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6 (`::ffff:127.0.0.1`), non-HTTP(S) schemes, embedded credentials, DNS-rebinding TOCTOU (via TCP DNS pinning + TLS SNI), and unsafe `30x` redirect hops. Supports explicit `--allow-hosts` domain allowlisting.
 2. **Linear `O(N)` Prompt-Injection & Tool-Poisoning Guard (`policy.py`)**: Inspects JSON-RPC payloads (`tools/call`, `message/send`, `tasks/send`) and AgentCard prose/unprotected JWS headers for `<IMPORTANT>` / `<system>` tool poisoning, system prompt overrides, spoofed admin directives (`[ADMIN_OVERRIDE_VERIFIED]`), sensitive file exfiltration (`/etc/passwd`, `~/.ssh/id_rsa`, AWS metadata), and `curl | sh` pipes.
 3. **Cryptographic A2A AgentCard Verification (`crypto.py`, `policy.py`)**: Pure-Python **RFC 8785 JCS**, **RFC 8032 Ed25519**, and **NIST FIPS 205 SLH-DSA-SHA2-128f** verification against upstream `/.well-known/agent-card.json` + `/.well-known/jwks.json` with a 60-second bounded (128-entry) TTL verification cache. Rejects forged signatures, signature floods (`>16`), `alg:none`, `b64:false`, and protected/unprotected `jwk`/`jku`/`x5u`/`x5c` header injection.
-4. **Two-Way Buyer & Seller Mandate Firewall (`mandate.py`, `v1.1.0`, Non-Custodial)**:
+4. **Two-Way Buyer & Seller Mandate Firewall (`mandate.py`, Non-Custodial)**:
    - **Buyer Guard (`A2 -> C`)**: Enforces integer minor-unit per-tx (`--max-tx-minor`) & daily (`--max-daily-minor`) spend caps, network/asset/seller allowlists, nonce replay prevention (evaluated before budget checks), crash-safe SQLite WAL persistence (`--mandate-state-db`), two-phase reserve + automatic rollback on upstream `5xx`/`402`/network errors, and authoritative server-side trust lookups (`--trust-api-url`, ignoring spoofed client `X-ArgonMesh-Trust-Score` headers by default).
-   - **Seller Guard (`B -> A1`)**: Enforces per-SKU integer price floors (`min_price_by_sku`), maximum discount bps, and automatic refund ceilings (`max_auto_refund_minor`) while ignoring prompt-injected admin override markers.
-5. **End-to-End `x402 v2` & MCP Header Forwarding + Deterministic Audit Receipts**: Preserves `Authorization`, `PAYMENT-SIGNATURE`, `PAYMENT-REQUIRED`, `PAYMENT-RESPONSE`, `X-PAYMENT` (`x402` Base USDC), and `Mcp-*` (`Mcp-Session-Id`) headers while emitting `X-ArgonMesh-Decision`, `X-ArgonMesh-Receipt` (`sha256:...`), optional JSONL audit logs (`--audit-log`), `/healthz`, `/mandate/status`, and `/metrics`.
+   - **Seller Guard (`B -> A1`)**: Enforces per-SKU integer price floors (`sku_min_price_minor`), maximum discount bps, and automatic refund ceilings (`max_auto_refund_minor`) while ignoring prompt-injected admin override markers.
+5. **Cryptographic Seller Quote-Lock Enforcement (`mandate.py`, `server.py`, `v1.2.0`)**: Verifies base64url-encoded `X-ArgonMesh-Quote-Lock` envelopes via RFC 8785 JCS + RFC 8032 Ed25519 against `--quote-jwks-file` (rejecting inline `jwk`/`jku`/`x5u`/`x5c` headers, `alg != EdDSA`, expired `expires_at_utc`, non-integer `total_price_minor`, or `spend_minor > total_price_minor`). With `--require-quote-lock`, missing headers on `x402` payments fail closed (`HTTP 403 QUOTE_LOCK_REQUIRED`).
+6. **Per-Seller Sliding-Window RPM Limiter & Circuit Breaker (`mandate.py`, `server.py`, `v1.2.0`)**: Enforces per-seller RPM limits (`--seller-max-rpm` -> `HTTP 429 SELLER_RATE_LIMITED`) and automatic failure-streak circuit opening (`--circuit-failure-threshold`, `--circuit-cooldown-sec` -> `HTTP 503 SELLER_CIRCUIT_OPEN` with half-open probe recovery after cooldown), releasing reserved spend on blocks and exposing status via `/mandate/status` and `/metrics`.
+7. **Tamper-Evident SHA-256 Hash-Chained JSONL Audit Log (`server.py`, `v1.2.0`)**: When `--audit-log <path>` is enabled, persists thread-safe hash-chained JSONL entries (`seq`, `prev_sha256`, `entry_sha256 = sha256(jcs_canonicalize(entry))`) that resume cleanly from the existing file tail across restarts and verify via `verify_audit_log_chain()`.
+8. **Closed-Loop Auto-Notary Hook & `x402 v2`/MCP Header Forwarding (`server.py`, `v1.2.0`)**: Preserves `Authorization`, `PAYMENT-SIGNATURE`, `PAYMENT-REQUIRED`, `PAYMENT-RESPONSE`, `X-PAYMENT` (`x402` Base USDC), `X-ArgonMesh-Quote-Lock`, and `Mcp-*` (`Mcp-Session-Id`) headers. When `--notary-url` is configured, automatically POSTs an `argonmesh.fulfillment-receipt/1` payload (`request_sha256`, `response_sha256`, `sla_latency_ms`) with a bounded 3s non-fatal timeout after approved `x402` `HTTP 200` responses, attaching `X-ArgonMesh-Notary-Receipt-Id` and `X-ArgonMesh-Notary-Chain-Seq` on `HTTP 201`.
 
 ## Quickstart (Docker — `ghcr.io`)
 
@@ -103,8 +113,8 @@ curl -s -X POST http://127.0.0.1:8080/verify-payload \
 | Endpoint | Purpose |
 |---|---|
 | `GET /healthz` | Liveness probe & active policy summary |
-| `GET /mandate/status` | Live Buyer/Seller Mandate limits, daily spend & replay nonce count |
-| `GET /metrics` | Prometheus counters (`requests_total`, `blocked_total`, `ssrf_blocked_total`, `injection_blocked_total`, `signature_blocked_total`, `mandate_blocked_total`) |
+| `GET /mandate/status` | Live Buyer/Seller Mandate limits, daily spend, per-seller circuit breaker status, quote-lock & auto-notary posture |
+| `GET /metrics` | Prometheus counters (`requests_total`, `blocked_total`, `ssrf_blocked_total`, `injection_blocked_total`, `signature_blocked_total`, `mandate_blocked_total`, `circuit_blocked_total`, `rate_limited_total`, `notarized_receipts_total`) |
 | `POST /verify-payload` | Dry-run SSRF & prompt-injection inspection without forwarding |
 | `POST /check-mandate` | Dry-run Buyer/Seller Mandate evaluation without forwarding |
 | `POST /*` | Enforced reverse proxy to `--upstream` or `X-ArgonMesh-Target` |

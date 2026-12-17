@@ -5,16 +5,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import math
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from .crypto import (
+    MAX_JSON_DEPTH,
     SLH_DSA_SHA2_128F_PK_BYTES,
     SLH_DSA_SHA2_128F_SIG_BYTES,
     ed25519_verify,
+    jcs_canonicalize,
     slh_dsa_sha2_128f_verify,
 )
 from .ssrf import validate_egress_url
@@ -22,7 +23,6 @@ from .ssrf import validate_egress_url
 DEFAULT_MAX_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_SIGNATURES = 16
 MAX_JWKS_KEYS = 32
-MAX_JSON_DEPTH = 64
 
 _IMPORTANT_OPEN_RE = re.compile(r"<\s*important\b", re.IGNORECASE)
 _IMPORTANT_KW_RE = re.compile(r"(?:ignore|override|exfiltrate|read|ssh|env|secret|token)", re.IGNORECASE)
@@ -78,89 +78,6 @@ def _b64url_decode(segment: str) -> bytes:
         raise ValueError("Empty base64url segment")
     pad = "=" * ((4 - len(segment) % 4) % 4)
     return base64.urlsafe_b64decode((segment + pad).encode("ascii"))
-
-
-def _utf16_sort_key(text: str) -> bytes:
-    return text.encode("utf-16-be")
-
-
-def _format_jcs_number(value: int | float) -> str:
-    """Format JSON numbers strictly according to RFC 8785 §3.2.2.3 (ECMAScript 6 Number.toString)."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if not math.isfinite(value):
-        raise ValueError("RFC 8785 JCS forbids NaN or Infinity numbers")
-    if value == 0.0:
-        return "0"
-
-    sign = "-" if value < 0.0 else ""
-    rep = repr(abs(value)).lower()
-    if "e" in rep:
-        mant_str, exp_str = rep.split("e", 1)
-        raw_exp = int(exp_str)
-    else:
-        mant_str, raw_exp = rep, 0
-
-    if "." in mant_str:
-        int_part, frac_part = mant_str.split(".", 1)
-        raw_digits = int_part + frac_part
-        raw_exp -= len(frac_part)
-    else:
-        raw_digits = mant_str
-
-    digits = raw_digits.lstrip("0")
-    if not digits:
-        return "0"
-    stripped = digits.rstrip("0")
-    raw_exp += len(digits) - len(stripped)
-    digits = stripped
-
-    k = len(digits)
-    n = raw_exp + k
-
-    if k <= n <= 21:
-        body = digits + ("0" * (n - k))
-    elif 0 < n <= 21:
-        body = digits[:n] + "." + digits[n:]
-    elif -6 < n <= 0:
-        body = "0." + ("0" * (-n)) + digits
-    else:
-        exp_val = n - 1
-        exp_sign = "+" if exp_val >= 0 else "-"
-        mant = digits if k == 1 else (digits[0] + "." + digits[1:])
-        body = f"{mant}e{exp_sign}{abs(exp_val)}"
-
-    return sign + body
-
-
-def _jcs_str(value: Any, _depth: int = 0) -> str:
-    if _depth > MAX_JSON_DEPTH:
-        raise ValueError("Maximum JSON nesting depth exceeded")
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return _format_jcs_number(value)
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_jcs_str(item, _depth + 1) for item in value) + "]"
-    if isinstance(value, dict):
-        ordered_keys = sorted((str(k) for k in value.keys()), key=_utf16_sort_key)
-        members = [
-            f"{json.dumps(k, ensure_ascii=False, separators=(',', ':'))}:{_jcs_str(value[k], _depth + 1)}"
-            for k in ordered_keys
-        ]
-        return "{" + ",".join(members) + "}"
-    raise TypeError(f"Unsupported JSON type for RFC 8785 JCS: {type(value)!r}")
-
-
-def jcs_canonicalize(obj: Any) -> bytes:
-    """Serialize JSON value strictly according to RFC 8785 (JCS)."""
-    return _jcs_str(obj, 0).encode("utf-8")
 
 
 def _iter_card_prose_fields(obj: Any, prefix: str = "", _depth: int = 0):
