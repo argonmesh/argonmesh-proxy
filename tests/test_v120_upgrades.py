@@ -12,16 +12,16 @@ Covers:
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timedelta, timezone
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -133,6 +133,9 @@ def test_hash_chained_audit_log_restart_resume_and_tamper_detection(tmp_path: Pa
             return
 
         def do_POST(self) -> None:  # noqa: N802
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln > 0:
+                _ = self.rfile.read(ln)
             raw = b'{"ok":true}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -242,6 +245,9 @@ def test_seller_circuit_breaker_trips_on_502_and_recovers_after_cooldown() -> No
             return
 
         def do_POST(self) -> None:  # noqa: N802
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln > 0:
+                _ = self.rfile.read(ln)
             state["upstream_hits"] += 1
             if state["fail_upstream"]:
                 raw = b'{"error":"bad_gateway"}'
@@ -360,6 +366,9 @@ def test_seller_sliding_window_rpm_rate_limiter_live_and_window_expiry() -> None
             return
 
         def do_POST(self) -> None:  # noqa: N802
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln > 0:
+                _ = self.rfile.read(ln)
             hits["count"] += 1
             raw = b'{"ok":true}'
             self.send_response(200)

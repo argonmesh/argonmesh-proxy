@@ -5,13 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import sys
 
 import pytest
 
@@ -19,17 +19,17 @@ HERE = Path(__file__).resolve().parent.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from argonmesh_proxy import __version__
-from argonmesh_proxy.crypto import ed25519_public_key_from_seed, ed25519_sign
-from argonmesh_proxy.policy import (
+from argonmesh_proxy import __version__  # noqa: E402
+from argonmesh_proxy.crypto import ed25519_public_key_from_seed, ed25519_sign  # noqa: E402
+from argonmesh_proxy.policy import (  # noqa: E402
     PolicyConfig,
     evaluate_request,
     jcs_canonicalize,
     scan_payload_for_injections,
     verify_agent_card_signatures,
 )
-from argonmesh_proxy.server import ArgonMeshProxyServer
-from argonmesh_proxy.ssrf import validate_egress_url
+from argonmesh_proxy.server import ArgonMeshProxyServer  # noqa: E402
+from argonmesh_proxy.ssrf import validate_egress_url  # noqa: E402
 
 
 def _b64u(data: bytes) -> str:

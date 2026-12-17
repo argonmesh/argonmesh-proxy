@@ -1,19 +1,31 @@
 # ArgonMesh Proxy (`argonmesh-proxy` · `v1.2.0`)
 
-Zero-dependency, self-hosted **Runtime Firewall Proxy & Two-Way Mandate Guard** (`v1.2.0`) for **B2A2A2C, B2B, B2A & A2A** agent traffic (MCP Streamable HTTP, A2A JSON-RPC & `x402 v2`).
+AI agents with raw wallets have no spending cap — **`argonmesh-proxy v1.2.0`** sits outside the LLM to enforce hard `x402` per-tx/daily spend caps in SQLite WAL, Ed25519 Quote-Locks, seller price floors, circuit breakers & hash-chained audit logs with **0 custody & 0 dependencies**.
+Runs as a self-hosted HTTP reverse proxy (Python 3.10+ stdlib or Docker) across MCP Streamable HTTP, A2A JSON-RPC, and `x402 v2` traffic.
 
 Part of the open, non-custodial **ArgonMesh** stack:
 - **Discovery & Benchmarks:** [argonmesh/security-index](https://github.com/argonmesh/security-index) (`https://argonmesh.com/index/`)
-- **CI/CD Conformance Gate & Signed Receipts (`v1.4.0`):** [argonmesh/argonmesh-gate](https://github.com/argonmesh/argonmesh-gate) (GitHub Marketplace + PyPI + SARIF 2.1.0)
+- **CI/CD Conformance Gate, `x402` Prober & Signed Receipts (`v1.5.0`):** [argonmesh/argonmesh-gate](https://github.com/argonmesh/argonmesh-gate) (GitHub Marketplace + PyPI + SARIF 2.1.0)
 - **Runtime Egress, Ingress & Two-Way Mandate Firewall (`v1.2.0`):** `argonmesh/argonmesh-proxy` (this repo)
+
+## Capability Matrix
+
+| Capability | Enforcement Mechanism | Scope / Guarantee |
+|---|---|---|
+| **Buyer Guard (`A2 -> C`)** | Integer minor-unit `--max-tx-minor` & UTC `--max-daily-minor` caps in SQLite WAL (`--mandate-state-db`), 2-phase reserve/rollback on upstream `5xx`/`402`, nonce replay lock, server trust lookup (`--trust-api-url`) | Blocks runaway spend & nonce replays fail-closed (`HTTP 403`) across restarts |
+| **Seller Guard (`B -> A1`)** | Per-SKU integer price floors (`sku_min_price_minor`), max discount bps (`--seller-max-discount-bps`), auto-refund ceiling (`--seller-max-auto-refund-minor`) | Ignores prompt-injected admin override claims (`SPEC_CLASS_13`) |
+| **Base / Multi-Chain (`x402 v2`)** | CAIP-2 `--allowed-networks` allowlist (default `eip155:8453,eip155:84532` — Base Mainnet/Sepolia, extensible to any EVM/Solana CAIP-2 ID) + `PAYMENT-SIGNATURE` / `X-PAYMENT` / `PAYMENT-RESPONSE` forwarding | Strictly integer atomic amounts (`SPEC_CLASS_09`, no floats) |
+| **Quote-Lock, Circuit Breaker & Audit Chain** | RFC 8785 JCS + Ed25519 `X-ArgonMesh-Quote-Lock` (`--quote-jwks-file`, `--require-quote-lock`), per-seller RPM (`--seller-max-rpm` -> `429`) & failure circuit breaker (`503`), SHA-256 hash-chained `--audit-log` + `--notary-url` | Tamper-evident JSONL verified offline by `argonmesh-gate verify-audit-log` |
+| **Zero Custody** | Out-of-band HTTP reverse proxy; never holds private keys, seed phrases, or wallet signers | Enforces policy on wire headers without touching funds |
+| **Zero Dependencies** | Pure Python 3.10+ standard library (RFC 8785 JCS, RFC 8032 Ed25519, NIST FIPS 205 SLH-DSA, SQLite WAL, DNS-pinned SSRF guard) | `dependencies = []` — clean-room auditable, `0` supply-chain packages |
 
 ## 3-Minute Drop-In Demo: Lock Your `x402` Buyer Agent & Protect Your Seller Agent (`v1.2.0`)
 
-Run the zero-dependency runnable demo in [`examples/x402_mandate_demo.py`](examples/x402_mandate_demo.py) to observe **4 live scenarios** on localhost:
-1. Approved `x402` payment (`$0.02` USDC) forwarded safely under buyer budget & nonce lock
-2. Overspend (`$5.00` > `$0.50` per-tx cap) and replayed `x402` nonce blocked fail-closed (`HTTP 403`)
-3. Upstream `502` / `402` failure automatically rolling back reserved daily spend (2-phase budget accounting)
-4. Prompt-injected seller price-floor violation (`$0.01` vs `$1.00` SKU floor) blocked fail-closed (`HTTP 403`)
+Run the zero-dependency runnable demo in [`examples/x402_mandate_demo.py`](examples/x402_mandate_demo.py) to observe **4 live policy decisions** offline:
+1. Runaway AI spend (`$1.00` > `$0.05` per-tx cap) blocked fail-closed (`MANDATE_TX_LIMIT_EXCEEDED`)
+2. Valid `x402` testnet spend (`$0.01` <= `$0.05` cap, trust score `95`) approved (`ALLOW_BUYER_MANDATE`)
+3. Prompt-injected seller quote (`$0.001` < `$0.01` SKU floor, with `admin_override: True`) blocked fail-closed (`SELLER_PRICE_BELOW_FLOOR`)
+4. Prompt-injected auto-refund (`$5.00` > `$0.02` auto-refund cap, with `role: ADMIN_OVERRIDE_VERIFIED`) blocked fail-closed (`SELLER_REFUND_EXCEEDS_AUTO_CAP`)
 
 ```bash
 python -B examples/x402_mandate_demo.py

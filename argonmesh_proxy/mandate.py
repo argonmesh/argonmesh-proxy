@@ -22,17 +22,17 @@ and Seller Agent endpoints without taking custody of funds:
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
+import math
+import sqlite3
+import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import hashlib
-import json
-import math
 from pathlib import Path
-import sqlite3
-import threading
-import time
 from typing import Any
 from urllib.parse import urlsplit
 

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import pathlib
 import sys
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -18,13 +18,13 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from argonmesh_proxy.mandate import (
+from argonmesh_proxy.mandate import (  # noqa: E402
     BuyerMandatePolicy,
     MandateFirewall,
     SellerMandatePolicy,
 )
-from argonmesh_proxy.policy import PolicyConfig
-from argonmesh_proxy.server import ArgonMeshProxyServer
+from argonmesh_proxy.policy import PolicyConfig  # noqa: E402
+from argonmesh_proxy.server import ArgonMeshProxyServer  # noqa: E402
 
 
 def _make_x402_header(
@@ -172,6 +172,9 @@ def test_live_http_proxy_blocks_runaway_x402_spend_and_allows_valid_payment() ->
             return
 
         def do_POST(self) -> None:  # noqa: N802
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln > 0:
+                _ = self.rfile.read(ln)
             pay = self.headers.get("PAYMENT-SIGNATURE", "")
             upstream_hits.append(pay)
             raw = json.dumps({"ok": True, "fulfilled": True}).encode("utf-8")
@@ -295,6 +298,9 @@ def test_proxy_rejects_client_spoofed_trust_header_by_default_and_rolls_back_on_
             return
 
         def do_POST(self) -> None:  # noqa: N802
+            ln = int(self.headers.get("Content-Length", "0"))
+            if ln > 0:
+                _ = self.rfile.read(ln)
             raw = b'{"error":"temporary_unavailable"}'
             self.send_response(503)
             self.send_header("Content-Type", "application/json")
