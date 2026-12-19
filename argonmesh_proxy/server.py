@@ -26,8 +26,10 @@ from .crypto import jcs_canonicalize
 from .mandate import (
     MandateDecision,
     MandateFirewall,
+    OfferPinStore,
     SellerCircuitBreaker,
     SpendReservation,
+    extract_x402_402_offers,
     extract_x402_spend_fields,
     parse_quote_lock_header,
     parse_x402_payment_header,
@@ -442,10 +444,19 @@ class ArgonMeshProxyServer(ThreadingHTTPServer):
         notary_url: str | None = None,
         buyer_agent_id: str = "argonmesh-proxy",
         notary_timeout_sec: float = 3.0,
+        pin_offer: bool = False,
+        require_offer_pin: bool = False,
+        offer_pin_ttl_sec: float = 300.0,
+        offer_pin_store: OfferPinStore | None = None,
     ) -> None:
         self.policy_config = config
         self.mandate_firewall = mandate_firewall
         self.circuit_breaker = circuit_breaker if circuit_breaker is not None else SellerCircuitBreaker()
+        self.pin_offer = bool(pin_offer or require_offer_pin)
+        self.require_offer_pin = bool(require_offer_pin)
+        self.offer_pin_store = (
+            offer_pin_store if offer_pin_store is not None else OfferPinStore(ttl_sec=float(offer_pin_ttl_sec))
+        )
         self.trust_api_url = (trust_api_url or "").strip() or None
         self.allow_client_trust_header = bool(allow_client_trust_header)
         self.require_quote_lock = bool(require_quote_lock)
@@ -824,6 +835,11 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
                         "required": self.server.require_quote_lock,
                         "jwks_configured": self.server.quote_jwks is not None,
                     },
+                    "offer_pinning": {
+                        "enabled": self.server.pin_offer,
+                        "required": self.server.require_offer_pin,
+                        **self.server.offer_pin_store.status_snapshot(),
+                    },
                     "auto_notary": {
                         "enabled": self.server.notary_url is not None,
                         "buyer_agent_id": self.server.buyer_agent_id,
@@ -864,25 +880,28 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
         if pay_hdr:
             raw_ts = self.headers.get("X-ArgonMesh-Trust-Score", "").strip()
             trust_val = int(raw_ts) if raw_ts.isdigit() else payload.get("trust_score")
+            agent_id = (self.headers.get("X-ArgonMesh-Agent-Id") or str(payload.get("agent_id") or "")).strip()
             md: MandateDecision = fw.evaluate_buyer_payment(
                 payment_header=pay_hdr,
                 target_url=str(payload.get("target_url") or self.headers.get("X-ArgonMesh-Target") or ""),
                 trust_score=trust_val if isinstance(trust_val, int) and not isinstance(trust_val, bool) else None,
                 commit_spend=bool(payload.get("commit_spend", False)),
+                agent_id=agent_id,
             )
         else:
             md = fw.evaluate_seller_action(payload)
 
+        resp_headers = {
+            "X-ArgonMesh-Decision": md.reason,
+            "X-ArgonMesh-Receipt": md.receipt_sha256,
+        }
         if not md.allowed:
-            self.server.metrics.record_mandate_block()
-        self._send_json(
-            md.status_code,
-            md.to_dict(),
-            extra_headers={
-                "X-ArgonMesh-Decision": md.reason,
-                "X-ArgonMesh-Receipt": md.receipt_sha256,
-            },
-        )
+            if md.status_code == 429:
+                self.server.metrics.record_rate_limit_block()
+                resp_headers["Retry-After"] = str(max(1, math.ceil(md.retry_after_sec or 1.0)))
+            else:
+                self.server.metrics.record_mandate_block()
+        self._send_json(md.status_code, md.to_dict(), extra_headers=resp_headers)
 
     def _handle_verify_only(self) -> None:
         body, status = self._read_body_bounded()
@@ -1074,6 +1093,29 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
                 return
             verified_quote_id = str(quote_doc.get("quote_id") or "").strip() or None
 
+        # Client-side 402 Offer Pinning enforcement (v1.3.0): binds initial 402 offer to paid retry
+        # on third-party x402 servers that do not yet emit signed X-ArgonMesh-Quote-Lock headers.
+        if self.server.pin_offer and pay_hdr and x402_fields is not None:
+            opd = self.server.offer_pin_store.verify_paid_retry(
+                resource_url=target_url,
+                network=str(x402_fields["network"]),
+                pay_to=str(x402_fields["pay_to"]),
+                amount_minor=int(x402_fields["amount_minor"]),
+                require_prior_pin=self.server.require_offer_pin,
+            )
+            if not opd.allowed:
+                self.server.metrics.record_mandate_block()
+                _audit_block(opd.status_code, opd.reason, opd.receipt_sha256)
+                self._send_json(
+                    opd.status_code,
+                    opd.to_dict(),
+                    extra_headers={
+                        "X-ArgonMesh-Decision": opd.reason,
+                        "X-ArgonMesh-Receipt": opd.receipt_sha256,
+                    },
+                )
+                return
+
         # B2A2A2C Buyer Mandate Firewall check before forwarding x402 payment headers
         if fw is not None and fw.buyer_policy is not None and pay_hdr:
             trust_val: int | None = None
@@ -1083,23 +1125,30 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
                 elif self.server.allow_client_trust_header:
                     raw_ts = self.headers.get("X-ArgonMesh-Trust-Score", "").strip()
                     trust_val = int(raw_ts) if raw_ts.isdigit() else None
+            agent_id = (
+                self.headers.get("X-ArgonMesh-Agent-Id")
+                or (str(x402_fields.get("payer") or "") if x402_fields else "")
+                or self.server.buyer_agent_id
+            ).strip()
             md = fw.evaluate_buyer_payment(
                 payment_header=pay_hdr,
                 target_url=target_url,
                 trust_score=trust_val,
                 commit_spend=True,
+                agent_id=agent_id,
             )
             if not md.allowed:
-                self.server.metrics.record_mandate_block()
+                md_headers = {
+                    "X-ArgonMesh-Decision": md.reason,
+                    "X-ArgonMesh-Receipt": md.receipt_sha256,
+                }
+                if md.status_code == 429:
+                    self.server.metrics.record_rate_limit_block()
+                    md_headers["Retry-After"] = str(max(1, math.ceil(md.retry_after_sec or 1.0)))
+                else:
+                    self.server.metrics.record_mandate_block()
                 _audit_block(md.status_code, md.reason, md.receipt_sha256)
-                self._send_json(
-                    md.status_code,
-                    md.to_dict(),
-                    extra_headers={
-                        "X-ArgonMesh-Decision": md.reason,
-                        "X-ArgonMesh-Receipt": md.receipt_sha256,
-                    },
-                )
+                self._send_json(md.status_code, md.to_dict(), extra_headers=md_headers)
                 return
             reservation = md.reservation
 
@@ -1233,11 +1282,18 @@ class _ArgonMeshProxyHandler(BaseHTTPRequestHandler):
             if fw is not None and reservation is not None and (exc.code == 402 or exc.code >= 500):
                 fw.release_reservation(reservation)
             err_body = exc.read(65536)
+            offer_pin_sha: str | None = None
+            if exc.code == 402 and self.server.pin_offer:
+                offers = extract_x402_402_offers(exc.headers, err_body)
+                if offers:
+                    offer_pin_sha = self.server.offer_pin_store.record_402_offers(target_url, offers)
             self.send_response(exc.code)
             self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
             self.send_header("Content-Length", str(len(err_body)))
             self.send_header("X-ArgonMesh-Decision", "ALLOW")
             self.send_header("X-ArgonMesh-Receipt", decision.receipt_sha256)
+            if offer_pin_sha:
+                self.send_header("X-ArgonMesh-Offer-Pin", offer_pin_sha)
             self._copy_safe_upstream_headers(exc.headers)
             self.end_headers()
             self.wfile.write(err_body)

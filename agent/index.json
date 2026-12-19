@@ -1,0 +1,84 @@
+{
+  "schema": "argonmesh.agent-surface/1",
+  "package": "argonmesh-proxy",
+  "version": "1.3.0",
+  "license": "MIT",
+  "repository": "https://github.com/argonmesh/argonmesh-proxy",
+  "container_image": "ghcr.io/argonmesh/argonmesh-proxy:1.3.0",
+  "custody_model": "non-custodial",
+  "dependencies": [],
+  "entrypoint_doc": "AGENTS.md",
+  "verification_command": "python -B agent/verify_agent_surface.py --check",
+  "consent_model": {
+    "rule": "user_merge_is_consent",
+    "auto_merge_allowed": false,
+    "touches_private_keys": false,
+    "pr_must_declare": [
+      "max_tx_minor",
+      "max_daily_minor",
+      "rolling_window_seconds",
+      "max_refusals_per_window",
+      "pin_offer"
+    ]
+  },
+  "endpoints": [
+    {"method": "GET", "path": "/healthz", "purpose": "Liveness probe and counters snapshot"},
+    {"method": "GET", "path": "/metrics", "purpose": "Prometheus exposition format counters"},
+    {"method": "GET", "path": "/mandate/status", "purpose": "Buyer/seller mandate state, rolling window reset_at_utc, refusal breaker & offer pinning stats"},
+    {"method": "POST", "path": "/verify-payload", "purpose": "Dry-run SSRF, prompt-injection & AgentCard policy evaluation"},
+    {"method": "POST", "path": "/check-mandate", "purpose": "Dry-run or stateful Buyer/Seller mandate check without forwarding"}
+  ],
+  "capabilities": [
+    {
+      "id": "rolling_window_budget",
+      "flag": "--rolling-window-seconds",
+      "default": 0,
+      "recommended": 86400,
+      "purpose": "Enforce sliding rolling-window spend caps persisted in SQLite WAL with deterministic reset_at_utc = oldest_charge_ts + window_sec (prevents UTC midnight double-bursts)."
+    },
+    {
+      "id": "per_agent_refusal_loop_breaker",
+      "flag": "--max-refusals-per-window",
+      "default": 0,
+      "recommended": 5,
+      "purpose": "Proxy-side per-agent refusal counter that fast-fails runaway retry frameworks with HTTP 429 AGENT_REFUSAL_LOOP_LOCKED + Retry-After."
+    },
+    {
+      "id": "client_side_offer_pinning",
+      "flag": "--pin-offer",
+      "strict_flag": "--require-offer-pin",
+      "ttl_flag": "--offer-pin-ttl-sec",
+      "purpose": "Pins (resource, network, amount_minor, payTo) from initial HTTP 402 responses and blocks drifted/escalated paid retries with HTTP 403 OFFER_PIN_DRIFT_DETECTED."
+    },
+    {
+      "id": "ed25519_quote_lock",
+      "flag": "--require-quote-lock",
+      "jwks_flag": "--quote-jwks-file",
+      "purpose": "Fail-closed Ed25519 + RFC 8785 JCS verification of server-signed X-ArgonMesh-Quote-Lock envelopes."
+    },
+    {
+      "id": "seller_circuit_breaker",
+      "flag": "--seller-max-rpm",
+      "purpose": "Per-seller sliding-window RPM limiter and 5xx consecutive-failure circuit breaker."
+    },
+    {
+      "id": "tamper_evident_audit_chain",
+      "flag": "--audit-log",
+      "purpose": "SHA-256 hash-chained JSONL audit log verifiable offline by argonmesh-gate verify-audit-log."
+    }
+  ],
+  "templates": [
+    {
+      "id": "mandate-policy",
+      "path": "agent/templates/mandate-policy.json",
+      "target_hint": "config/argonmesh-mandate.json",
+      "description": "Non-custodial buyer + seller integer minor-unit mandate policy with 24h rolling window and refusal loop breaker."
+    },
+    {
+      "id": "docker-compose-sidecar",
+      "path": "agent/templates/docker-compose.argonmesh-proxy.yml",
+      "target_hint": "docker-compose.argonmesh-proxy.yml",
+      "description": "Drop-in Docker Compose sidecar binding 127.0.0.1:8080 with SQLite WAL persistence and 402 offer pinning."
+    }
+  ]
+}

@@ -1,25 +1,27 @@
-# ArgonMesh Proxy (`argonmesh-proxy` · `v1.2.0`)
+# ArgonMesh Proxy (`argonmesh-proxy` · `v1.3.0`)
 
-AI agents with raw wallets have no spending cap — **`argonmesh-proxy v1.2.0`** sits outside the LLM to enforce hard `x402` per-tx/daily spend caps in SQLite WAL, Ed25519 Quote-Locks, seller price floors, circuit breakers & hash-chained audit logs with **0 custody & 0 dependencies**.
+AI agents with raw wallets have no spending cap — **`argonmesh-proxy v1.3.0`** sits outside the LLM to enforce hard `x402` per-tx & sliding rolling-window spend caps in SQLite WAL, per-agent refusal loop circuit breaking (`429 AGENT_REFUSAL_LOOP_LOCKED`), client-side `402` Offer Pinning (`--pin-offer`), Ed25519 Quote-Locks, seller price floors & hash-chained audit logs with **0 custody & 0 dependencies**.
 Runs as a self-hosted HTTP reverse proxy (Python 3.10+ stdlib or Docker) across MCP Streamable HTTP, A2A JSON-RPC, and `x402 v2` traffic.
 
 Part of the open, non-custodial **ArgonMesh** stack:
 - **Discovery & Benchmarks:** [argonmesh/security-index](https://github.com/argonmesh/security-index) (`https://argonmesh.com/index/`)
-- **CI/CD Conformance Gate, `x402` Prober & Signed Receipts (`v1.5.0`):** [argonmesh/argonmesh-gate](https://github.com/argonmesh/argonmesh-gate) (GitHub Marketplace + PyPI + SARIF 2.1.0)
-- **Runtime Egress, Ingress & Two-Way Mandate Firewall (`v1.2.0`):** `argonmesh/argonmesh-proxy` (this repo)
+- **CI/CD Conformance Gate, `x402` Prober & Signed Receipts (`v1.5.1`):** [argonmesh/argonmesh-gate](https://github.com/argonmesh/argonmesh-gate) (GitHub Marketplace + PyPI + SARIF 2.1.0)
+- **Runtime Egress, Ingress & Two-Way Mandate Firewall (`v1.3.0`):** `argonmesh/argonmesh-proxy` (this repo · machine-readable agent adoption surface in [`AGENTS.md`](AGENTS.md) & [`agent/index.json`](agent/index.json))
 
 ## Capability Matrix
 
 | Capability | Enforcement Mechanism | Scope / Guarantee |
 |---|---|---|
-| **Buyer Guard (`A2 -> C`)** | Integer minor-unit `--max-tx-minor` & UTC `--max-daily-minor` caps in SQLite WAL (`--mandate-state-db`), 2-phase reserve/rollback on upstream `5xx`/`402`, nonce replay lock, server trust lookup (`--trust-api-url`) | Blocks runaway spend & nonce replays fail-closed (`HTTP 403`) across restarts |
+| **Buyer Guard (`A2 -> C`)** | Integer minor-unit `--max-tx-minor`, sliding `--rolling-window-seconds` (`86400` prevents UTC midnight double-bursts, deterministic `reset_at_utc = oldest_charge_ts + window_sec`) or UTC `--max-daily-minor` in SQLite WAL (`--mandate-state-db`), 2-phase reserve/rollback on `5xx`/`402`, nonce replay lock, server trust lookup (`--trust-api-url`) | Blocks runaway spend & nonce replays fail-closed (`HTTP 403` with `retryable: false`, `max_tx_minor`, `reset_at_utc`) across restarts |
+| **Per-Agent Refusal Loop Breaker (`v1.3.0`)** | Proxy-side per-agent refusal counter (`--max-refusals-per-window`, `--refusal-window-seconds`) keyed by `X-ArgonMesh-Agent-Id` / payer | Fast-fails runaway retry frameworks that ignore `403` JSON bodies with `HTTP 429 AGENT_REFUSAL_LOOP_LOCKED` + `Retry-After` without isolating healthy agents |
+| **Client-Side `402` Offer Pinning (`v1.3.0`)** | Records `(resource, network, amount_minor, payTo)` SHA-256 pin from initial `402` (`X-ArgonMesh-Offer-Pin`) via `--pin-offer` / `--require-offer-pin` | Works with `100%` of third-party `x402` servers that do not yet sign Quote-Locks; blocks drifted/escalated retries (`HTTP 403 OFFER_PIN_DRIFT_DETECTED`) |
 | **Seller Guard (`B -> A1`)** | Per-SKU integer price floors (`sku_min_price_minor`), max discount bps (`--seller-max-discount-bps`), auto-refund ceiling (`--seller-max-auto-refund-minor`) | Ignores prompt-injected admin override claims (`SPEC_CLASS_13`) |
 | **Base / Multi-Chain (`x402 v2`)** | CAIP-2 `--allowed-networks` allowlist (default `eip155:8453,eip155:84532` — Base Mainnet/Sepolia, extensible to any EVM/Solana CAIP-2 ID) + `PAYMENT-SIGNATURE` / `X-PAYMENT` / `PAYMENT-RESPONSE` forwarding | Strictly integer atomic amounts (`SPEC_CLASS_09`, no floats) |
 | **Quote-Lock, Circuit Breaker & Audit Chain** | RFC 8785 JCS + Ed25519 `X-ArgonMesh-Quote-Lock` (`--quote-jwks-file`, `--require-quote-lock`), per-seller RPM (`--seller-max-rpm` -> `429`) & failure circuit breaker (`503`), SHA-256 hash-chained `--audit-log` + `--notary-url` | Tamper-evident JSONL verified offline by `argonmesh-gate verify-audit-log` |
-| **Zero Custody** | Out-of-band HTTP reverse proxy; never holds private keys, seed phrases, or wallet signers | Enforces policy on wire headers without touching funds |
-| **Zero Dependencies** | Pure Python 3.10+ standard library (RFC 8785 JCS, RFC 8032 Ed25519, NIST FIPS 205 SLH-DSA, SQLite WAL, DNS-pinned SSRF guard) | `dependencies = []` — clean-room auditable, `0` supply-chain packages |
+| **Machine-Readable Agent Surface (`v1.3.0`)** | [`AGENTS.md`](AGENTS.md) + [`agent/index.json`](agent/index.json) + drop-in templates + `python -B agent/verify_agent_surface.py --check` | Enables coding agents to open clean PR integrations without touching private keys |
+| **Zero Custody & Zero Dependencies** | Pure Python 3.10+ standard library (RFC 8785 JCS, RFC 8032 Ed25519, NIST FIPS 205 SLH-DSA, SQLite WAL, DNS-pinned SSRF guard) | `dependencies = []` — clean-room auditable, `0` supply-chain packages, never holds keys |
 
-## 3-Minute Drop-In Demo: Lock Your `x402` Buyer Agent & Protect Your Seller Agent (`v1.2.0`)
+## 3-Minute Drop-In Demo: Lock Your `x402` Buyer Agent & Protect Your Seller Agent (`v1.3.0`)
 
 Run the zero-dependency runnable demo in [`examples/x402_mandate_demo.py`](examples/x402_mandate_demo.py) to observe **4 live policy decisions** offline:
 1. Runaway AI spend (`$1.00` > `$0.05` per-tx cap) blocked fail-closed (`MANDATE_TX_LIMIT_EXCEEDED`)

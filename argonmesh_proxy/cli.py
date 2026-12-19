@@ -90,6 +90,41 @@ def build_parser() -> argparse.ArgumentParser:
         default="argonmesh-proxy",
         help="Buyer agent identifier included in auto-notarized argonmesh.fulfillment-receipt/1 payloads (default: argonmesh-proxy)",
     )
+    # v1.3.0 Sliding Rolling-Window Cap, Per-Agent Refusal Loop Breaker & Client-Side 402 Offer Pinning
+    p.add_argument(
+        "--rolling-window-seconds",
+        type=int,
+        default=0,
+        help="Sliding rolling-window budget horizon in seconds (e.g. 86400; 0 = legacy UTC calendar day)",
+    )
+    p.add_argument(
+        "--max-refusals-per-window",
+        type=int,
+        default=0,
+        help="Proxy-side per-agent refusal cap before fast-failing retry loops with HTTP 429 (0 = disabled)",
+    )
+    p.add_argument(
+        "--refusal-window-seconds",
+        type=int,
+        default=60,
+        help="Sliding window in seconds for per-agent refusal loop detection (default: 60)",
+    )
+    p.add_argument(
+        "--pin-offer",
+        action="store_true",
+        help="Record initial HTTP 402 (resource, network, amount, payTo) offers and fail-closed on drift at paid retry",
+    )
+    p.add_argument(
+        "--require-offer-pin",
+        action="store_true",
+        help="Strict fail-closed mode: reject paid retries without a prior pinned 402 offer (OFFER_PIN_REQUIRED)",
+    )
+    p.add_argument(
+        "--offer-pin-ttl-sec",
+        type=float,
+        default=300.0,
+        help="TTL in seconds for client-side pinned 402 offers (default: 300.0)",
+    )
     return p
 
 
@@ -108,6 +143,9 @@ def build_mandate_firewall_from_args(args: argparse.Namespace) -> MandateFirewal
             max_daily_minor=int(max_daily),
             allowed_networks=nets,
             min_trust_score=int(args.min_trust_score),
+            rolling_window_seconds=int(getattr(args, "rolling_window_seconds", 0) or 0),
+            max_refusals_per_window=int(getattr(args, "max_refusals_per_window", 0) or 0),
+            refusal_window_seconds=int(getattr(args, "refusal_window_seconds", 60) or 60),
         )
 
     if args.seller_min_price_minor is not None or args.seller_max_auto_refund_minor is not None:
@@ -154,12 +192,15 @@ def main(argv: list[str] | None = None) -> int:
         require_quote_lock=bool(args.require_quote_lock),
         notary_url=(args.notary_url or None),
         buyer_agent_id=str(args.buyer_agent_id or "argonmesh-proxy"),
+        pin_offer=bool(args.pin_offer),
+        require_offer_pin=bool(args.require_offer_pin),
+        offer_pin_ttl_sec=float(args.offer_pin_ttl_sec),
     )
     print(
         f"argonmesh-proxy v{__version__} listening on http://{args.host}:{args.port} "
         f"(require_agent_card={cfg.require_agent_card_sig}, block_injections={cfg.block_injections}, "
         f"mandate_firewall={fw is not None}, require_quote_lock={srv.require_quote_lock}, "
-        f"auto_notary={srv.notary_url is not None})",
+        f"pin_offer={srv.pin_offer}, auto_notary={srv.notary_url is not None})",
         file=sys.stderr,
         flush=True,
     )

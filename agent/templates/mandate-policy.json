@@ -1,0 +1,21 @@
+{
+  "buyer": {
+    "max_tx_minor": 50000,
+    "max_daily_minor": 500000,
+    "rolling_window_seconds": 86400,
+    "max_refusals_per_window": 5,
+    "refusal_window_seconds": 60,
+    "allowed_networks": ["eip155:8453", "eip155:84532"],
+    "allowed_payees": [],
+    "min_trust_score": 0,
+    "kill_switch_active": false,
+    "currency": "USDC"
+  },
+  "seller": {
+    "default_min_price_minor": 10000,
+    "sku_min_price_minor": {},
+    "max_auto_refund_minor": 50000,
+    "max_discount_bps": 1000,
+    "kill_switch_active": false
+  }
+}

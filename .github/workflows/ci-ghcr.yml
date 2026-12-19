@@ -27,7 +27,9 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           PYTHONPATH: "."
-        run: python -m pytest -q tests
+        run: |
+          python -B -m pytest -q tests
+          python -B agent/verify_agent_surface.py --check
 
   publish-ghcr:
     needs: test

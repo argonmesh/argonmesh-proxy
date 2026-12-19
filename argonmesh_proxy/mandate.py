@@ -28,13 +28,13 @@ import math
 import sqlite3
 import threading
 import time
-from collections import deque
-from collections.abc import Callable
+from collections import OrderedDict, deque
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from .crypto import ed25519_verify, jcs_canonicalize
 
@@ -116,6 +116,33 @@ def _utc_day_key(now_utc: datetime | None = None) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
+def _next_utc_midnight_iso(now_utc: datetime) -> str:
+    dt = now_utc.astimezone(timezone.utc)
+    nxt = dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    return nxt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _epoch_to_iso_utc(ts_epoch: float) -> str:
+    return datetime.fromtimestamp(ts_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_resource_pin_key(url: str) -> str:
+    """Normalize an HTTP(S) resource URL to a canonical `(scheme, host[:port], path, query)` pin key."""
+    parsed = urlsplit((url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port and ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        port = None
+    host_fmt = f"[{host}]" if ":" in host else host
+    netloc = f"{host_fmt}:{port}" if port else host_fmt
+    path = parsed.path or "/"
+    return urlunsplit((scheme, netloc, path, parsed.query, ""))
+
+
 @dataclass(frozen=True)
 class BuyerMandatePolicy:
     """Non-custodial spending envelope for an autonomous Buyer/Broker Agent (A2 -> C)."""
@@ -127,6 +154,9 @@ class BuyerMandatePolicy:
     min_trust_score: int = 0
     kill_switch_active: bool = False
     currency: str = "USDC"
+    rolling_window_seconds: int = 0
+    max_refusals_per_window: int = 0
+    refusal_window_seconds: int = 60
 
     def __post_init__(self) -> None:
         if not _is_nonneg_int(self.max_tx_minor):
@@ -135,6 +165,12 @@ class BuyerMandatePolicy:
             raise ValueError("max_daily_minor must be a non-negative integer (SPEC_CLASS_09)")
         if not _is_nonneg_int(self.min_trust_score) or self.min_trust_score > 100:
             raise ValueError("min_trust_score must be an integer in 0..100")
+        if not _is_nonneg_int(self.rolling_window_seconds):
+            raise ValueError("rolling_window_seconds must be a non-negative integer")
+        if not _is_nonneg_int(self.max_refusals_per_window):
+            raise ValueError("max_refusals_per_window must be a non-negative integer")
+        if not _is_pos_int(self.refusal_window_seconds):
+            raise ValueError("refusal_window_seconds must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -166,6 +202,7 @@ class SpendReservation:
     day_key: str
     amount_minor: int
     nonce_key: str
+    event_ts: float | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +217,10 @@ class MandateDecision:
     daily_remaining_minor: int | None = None
     receipt_sha256: str = ""
     reservation: SpendReservation | None = None
+    retryable: bool | None = None
+    max_tx_minor: int | None = None
+    reset_at_utc: str | None = None
+    retry_after_sec: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -196,6 +237,14 @@ class MandateDecision:
             out["daily_spent_minor"] = self.daily_spent_minor
         if self.daily_remaining_minor is not None:
             out["daily_remaining_minor"] = self.daily_remaining_minor
+        if self.retryable is not None:
+            out["retryable"] = self.retryable
+        if self.max_tx_minor is not None:
+            out["max_tx_minor"] = self.max_tx_minor
+        if self.reset_at_utc is not None:
+            out["reset_at_utc"] = self.reset_at_utc
+        if self.retry_after_sec is not None and self.retry_after_sec > 0.0:
+            out["retry_after_sec"] = round(self.retry_after_sec, 3)
         return out
 
 
@@ -281,6 +330,9 @@ def load_mandate_policies_from_file(config_path: str | Path) -> tuple[BuyerManda
             min_trust_score=int(b.get("min_trust_score", 0)),
             kill_switch_active=bool(b.get("kill_switch_active", False)),
             currency=str(b.get("currency", "USDC")).strip() or "USDC",
+            rolling_window_seconds=int(b.get("rolling_window_seconds", 0)),
+            max_refusals_per_window=int(b.get("max_refusals_per_window", 0)),
+            refusal_window_seconds=int(b.get("refusal_window_seconds", 60)),
         )
 
     seller: SellerMandatePolicy | None = None
@@ -313,9 +365,12 @@ class MandateFirewall:
         self._max_tracked_nonces = max(64, int(max_tracked_nonces))
         self._lock = threading.Lock()
         self._daily_spent_by_day: dict[str, int] = {}
+        self._rolling_spends: deque[tuple[float, int, str]] = deque()
+        self._agent_refusals: dict[str, deque[float]] = {}
         self._seen_nonces: dict[str, str] = {}  # nonce_key -> day_key
         self._buyer_tx_count = 0
         self._buyer_blocked_count = 0
+        self._refusal_loop_blocked_count = 0
         self._seller_blocked_count = 0
         self._db_path = Path(state_sqlite_path) if state_sqlite_path else None
         self._conn: sqlite3.Connection | None = None
@@ -345,12 +400,26 @@ class MandateFirewall:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mandate_rolling_spend (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_epoch REAL NOT NULL,
+                amount_minor INTEGER NOT NULL,
+                nonce_key TEXT NOT NULL
+            )
+            """
+        )
         conn.commit()
         for day_key, spent_minor, tx_count in conn.execute("SELECT day_key, spent_minor, tx_count FROM mandate_daily_spend"):
             self._daily_spent_by_day[str(day_key)] = int(spent_minor)
             self._buyer_tx_count += int(tx_count)
         for nonce_key, day_key in conn.execute("SELECT nonce_key, day_key FROM mandate_seen_nonces"):
             self._seen_nonces[str(nonce_key)] = str(day_key)
+        for ts_epoch, amount_minor, nonce_key in conn.execute(
+            "SELECT ts_epoch, amount_minor, nonce_key FROM mandate_rolling_spend ORDER BY ts_epoch ASC, id ASC"
+        ):
+            self._rolling_spends.append((float(ts_epoch), int(amount_minor), str(nonce_key)))
         self._conn = conn
 
     def close(self) -> None:
@@ -385,14 +454,73 @@ class MandateFirewall:
         self._conn.execute("DELETE FROM mandate_seen_nonces WHERE nonce_key = ?", (nonce_key,))
         self._conn.commit()
 
+    def _persist_rolling_spend_locked(self, ts_epoch: float, amount_minor: int, nonce_key: str) -> None:
+        if self._conn is None:
+            return
+        self._conn.execute(
+            "INSERT INTO mandate_rolling_spend (ts_epoch, amount_minor, nonce_key) VALUES (?, ?, ?)",
+            (float(ts_epoch), int(amount_minor), str(nonce_key)),
+        )
+        self._conn.commit()
+
+    def _prune_rolling_locked(self, now_ts: float, window_sec: int) -> None:
+        cutoff = now_ts - float(window_sec)
+        pruned = False
+        while self._rolling_spends and self._rolling_spends[0][0] <= cutoff:
+            self._rolling_spends.popleft()
+            pruned = True
+        if pruned and self._conn is not None:
+            self._conn.execute("DELETE FROM mandate_rolling_spend WHERE ts_epoch <= ?", (cutoff,))
+            self._conn.commit()
+
+    def _remove_rolling_spend_locked(self, ts_epoch: float, amount_minor: int, nonce_key: str) -> None:
+        for idx in range(len(self._rolling_spends) - 1, -1, -1):
+            ev_ts, ev_amt, ev_nonce = self._rolling_spends[idx]
+            if ev_ts == ts_epoch and ev_amt == amount_minor and ev_nonce == nonce_key:
+                del self._rolling_spends[idx]
+                break
+        if self._conn is not None:
+            self._conn.execute(
+                """
+                DELETE FROM mandate_rolling_spend
+                WHERE id = (
+                    SELECT id FROM mandate_rolling_spend
+                    WHERE ts_epoch = ? AND amount_minor = ? AND nonce_key = ?
+                    ORDER BY id DESC LIMIT 1
+                )
+                """,
+                (float(ts_epoch), int(amount_minor), str(nonce_key)),
+            )
+            self._conn.commit()
+
+    def _current_budget_state_locked(self, now_dt: datetime) -> tuple[int, str | None]:
+        pol = self.buyer_policy
+        assert pol is not None
+        if pol.rolling_window_seconds > 0:
+            now_ts = now_dt.timestamp()
+            self._prune_rolling_locked(now_ts, pol.rolling_window_seconds)
+            spent = sum(amt for _, amt, _ in self._rolling_spends)
+            reset_iso = (
+                _epoch_to_iso_utc(self._rolling_spends[0][0] + pol.rolling_window_seconds)
+                if self._rolling_spends
+                else None
+            )
+            return spent, reset_iso
+        day = _utc_day_key(now_dt)
+        return self._daily_spent_by_day.get(day, 0), _next_utc_midnight_iso(now_dt)
+
     def status_snapshot(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
-        day = _utc_day_key(now_utc)
+        now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        day = _utc_day_key(now_dt)
         with self._lock:
-            spent = self._daily_spent_by_day.get(day, 0)
             buyer_info: dict[str, Any] | None = None
             if self.buyer_policy is not None:
+                spent, reset_at_utc = self._current_budget_state_locked(now_dt)
                 buyer_info = {
                     "utc_day": day,
+                    "window_mode": "rolling" if self.buyer_policy.rolling_window_seconds > 0 else "utc_day",
+                    "rolling_window_seconds": self.buyer_policy.rolling_window_seconds,
+                    "reset_at_utc": reset_at_utc,
                     "currency": self.buyer_policy.currency,
                     "max_tx_minor": self.buyer_policy.max_tx_minor,
                     "max_daily_minor": self.buyer_policy.max_daily_minor,
@@ -400,6 +528,9 @@ class MandateFirewall:
                     "daily_remaining_minor": max(0, self.buyer_policy.max_daily_minor - spent),
                     "min_trust_score": self.buyer_policy.min_trust_score,
                     "kill_switch_active": self.buyer_policy.kill_switch_active,
+                    "max_refusals_per_window": self.buyer_policy.max_refusals_per_window,
+                    "refusal_window_seconds": self.buyer_policy.refusal_window_seconds,
+                    "refusal_loop_blocked_count": self._refusal_loop_blocked_count,
                     "approved_tx_count": self._buyer_tx_count,
                     "blocked_count": self._buyer_blocked_count,
                     "wal_persistent": self._conn is not None,
@@ -427,6 +558,8 @@ class MandateFirewall:
             cur = self._daily_spent_by_day.get(reservation.day_key, 0)
             new_spent = max(0, cur - reservation.amount_minor)
             self._daily_spent_by_day[reservation.day_key] = new_spent
+            if reservation.event_ts is not None:
+                self._remove_rolling_spend_locked(reservation.event_ts, reservation.amount_minor, reservation.nonce_key)
             self._buyer_tx_count = max(0, self._buyer_tx_count - 1)
             if release_nonce and reservation.nonce_key:
                 self._seen_nonces.pop(reservation.nonce_key, None)
@@ -441,6 +574,7 @@ class MandateFirewall:
         trust_score: int | None = None,
         now_utc: datetime | None = None,
         commit_spend: bool = True,
+        agent_id: str = "",
     ) -> MandateDecision:
         """Enforce Buyer (A2 -> C) Spending Mandate on an outbound x402 payment header."""
         pol = self.buyer_policy
@@ -454,40 +588,86 @@ class MandateFirewall:
                 receipt_sha256=_decision_digest({"dir": "BUYER_A2_C", "target": target_url, "reason": "NONE"}),
             )
 
-        day = _utc_day_key(now_utc)
-
-        def _deny(reason: str, detail: str, amount: int | None = None, spent_now: int = 0) -> MandateDecision:
-            self._buyer_blocked_count += 1
-            return MandateDecision(
-                allowed=False,
-                direction="BUYER_A2_C",
-                status_code=403,
-                reason=reason,
-                detail=detail,
-                amount_minor=amount,
-                daily_spent_minor=spent_now,
-                daily_remaining_minor=max(0, pol.max_daily_minor - spent_now),
-                receipt_sha256=_decision_digest({
-                    "dir": "BUYER_A2_C",
-                    "day": day,
-                    "target": target_url,
-                    "reason": reason,
-                    "amount": amount,
-                }),
-            )
+        now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        now_ts = now_dt.timestamp()
+        day = _utc_day_key(now_dt)
+        agent_key = (agent_id or "").strip().lower() or "default"
 
         with self._lock:
-            spent_today = self._daily_spent_by_day.get(day, 0)
+            spent_now, reset_at_utc = self._current_budget_state_locked(now_dt)
+
+            # Proxy-side per-agent refusal loop breaker (v1.3.0): stops runaway retry frameworks
+            # that branch on HTTP status and ignore JSON body hints.
+            if pol.max_refusals_per_window > 0:
+                ref_dq = self._agent_refusals.setdefault(agent_key, deque())
+                ref_cutoff = now_ts - float(pol.refusal_window_seconds)
+                while ref_dq and ref_dq[0] <= ref_cutoff:
+                    ref_dq.popleft()
+                if len(ref_dq) >= pol.max_refusals_per_window:
+                    unlock_ts = ref_dq[0] + float(pol.refusal_window_seconds)
+                    retry_after = max(1.0, unlock_ts - now_ts)
+                    self._buyer_blocked_count += 1
+                    self._refusal_loop_blocked_count += 1
+                    return MandateDecision(
+                        allowed=False,
+                        direction="BUYER_A2_C",
+                        status_code=429,
+                        reason="AGENT_REFUSAL_LOOP_LOCKED",
+                        detail=(
+                            f"Agent '{agent_key}' hit {len(ref_dq)}/{pol.max_refusals_per_window} "
+                            f"refusals within {pol.refusal_window_seconds}s; proxy fast-failing retry loop"
+                        ),
+                        daily_spent_minor=spent_now,
+                        daily_remaining_minor=max(0, pol.max_daily_minor - spent_now),
+                        retryable=False,
+                        max_tx_minor=pol.max_tx_minor,
+                        reset_at_utc=_epoch_to_iso_utc(unlock_ts),
+                        retry_after_sec=retry_after,
+                        receipt_sha256=_decision_digest({
+                            "dir": "BUYER_A2_C",
+                            "day": day,
+                            "agent": agent_key,
+                            "target": target_url,
+                            "reason": "AGENT_REFUSAL_LOOP_LOCKED",
+                        }),
+                    )
+
+            def _deny(reason: str, detail: str, amount: int | None = None) -> MandateDecision:
+                self._buyer_blocked_count += 1
+                if pol.max_refusals_per_window > 0:
+                    dq = self._agent_refusals.setdefault(agent_key, deque())
+                    dq.append(now_ts)
+                return MandateDecision(
+                    allowed=False,
+                    direction="BUYER_A2_C",
+                    status_code=403,
+                    reason=reason,
+                    detail=detail,
+                    amount_minor=amount,
+                    daily_spent_minor=spent_now,
+                    daily_remaining_minor=max(0, pol.max_daily_minor - spent_now),
+                    retryable=False,
+                    max_tx_minor=pol.max_tx_minor,
+                    reset_at_utc=reset_at_utc,
+                    receipt_sha256=_decision_digest({
+                        "dir": "BUYER_A2_C",
+                        "day": day,
+                        "target": target_url,
+                        "reason": reason,
+                        "amount": amount,
+                    }),
+                )
+
             if pol.kill_switch_active:
-                return _deny("MANDATE_KILL_SWITCH_ACTIVE", "Emergency spending kill-switch is active", spent_now=spent_today)
+                return _deny("MANDATE_KILL_SWITCH_ACTIVE", "Emergency spending kill-switch is active")
 
             payment_obj, parse_err = parse_x402_payment_header(payment_header)
             if payment_obj is None:
-                return _deny(parse_err, "Unable to decode x402 payment header", spent_now=spent_today)
+                return _deny(parse_err, "Unable to decode x402 payment header")
 
             fields, ext_err = extract_x402_spend_fields(payment_obj)
             if fields is None:
-                return _deny(ext_err, "Required payment fields missing or non-integer", spent_now=spent_today)
+                return _deny(ext_err, "Required payment fields missing or non-integer")
 
             amount = int(fields["amount_minor"])
             network = str(fields["network"])
@@ -500,7 +680,6 @@ class MandateFirewall:
                     "MANDATE_NETWORK_FORBIDDEN",
                     f"Network '{network}' not in allowed_networks={list(pol.allowed_networks)}",
                     amount=amount,
-                    spent_now=spent_today,
                 )
 
             if pol.allowed_payees:
@@ -510,7 +689,6 @@ class MandateFirewall:
                         "MANDATE_PAYEE_NOT_ALLOWED",
                         f"Recipient '{pay_to}' is not in allowed_payees whitelist",
                         amount=amount,
-                        spent_now=spent_today,
                     )
 
             if pol.min_trust_score > 0:
@@ -519,7 +697,6 @@ class MandateFirewall:
                         "MANDATE_TRUST_SCORE_BELOW_FLOOR",
                         f"Peer trust score {trust_score!r} is below required floor {pol.min_trust_score}",
                         amount=amount,
-                        spent_now=spent_today,
                     )
 
             nonce_key = f"{network}|{payer.lower()}|{nonce.lower()}" if nonce else ""
@@ -528,7 +705,6 @@ class MandateFirewall:
                     "MANDATE_NONCE_REPLAY_BLOCKED",
                     f"Duplicate payment nonce '{nonce}' blocked to prevent retry-loop double spend",
                     amount=amount,
-                    spent_now=spent_today,
                 )
 
             if amount > pol.max_tx_minor:
@@ -536,40 +712,61 @@ class MandateFirewall:
                     "MANDATE_TX_LIMIT_EXCEEDED",
                     f"Payment {amount} exceeds per-tx ceiling {pol.max_tx_minor} ({pol.currency})",
                     amount=amount,
-                    spent_now=spent_today,
                 )
 
-            if spent_today + amount > pol.max_daily_minor:
+            if spent_now + amount > pol.max_daily_minor:
+                cap_label = (
+                    f"rolling {pol.rolling_window_seconds}s cap"
+                    if pol.rolling_window_seconds > 0
+                    else "UTC daily cap"
+                )
                 return _deny(
                     "MANDATE_DAILY_BUDGET_EXCEEDED",
-                    f"Spend {spent_today} + {amount} exceeds UTC daily cap {pol.max_daily_minor} ({pol.currency})",
+                    f"Spend {spent_now} + {amount} exceeds {cap_label} {pol.max_daily_minor} ({pol.currency})",
                     amount=amount,
-                    spent_now=spent_today,
                 )
 
-            new_spent = spent_today
+            new_spent = spent_now
             reservation: SpendReservation | None = None
             if commit_spend:
-                new_spent = spent_today + amount
-                self._daily_spent_by_day[day] = new_spent
+                new_spent = spent_now + amount
+                day_total = self._daily_spent_by_day.get(day, 0) + amount
+                self._daily_spent_by_day[day] = day_total
                 self._buyer_tx_count += 1
                 if nonce_key:
                     if len(self._seen_nonces) >= self._max_tracked_nonces:
                         oldest = next(iter(self._seen_nonces))
                         self._seen_nonces.pop(oldest, None)
                     self._seen_nonces[nonce_key] = day
-                self._persist_spend_locked(day, new_spent, nonce_key, 1)
-                reservation = SpendReservation(day_key=day, amount_minor=amount, nonce_key=nonce_key)
+                self._persist_spend_locked(day, day_total, nonce_key, 1)
+                ev_ts: float | None = None
+                if pol.rolling_window_seconds > 0:
+                    ev_ts = now_ts
+                    self._rolling_spends.append((ev_ts, amount, nonce_key))
+                    self._persist_rolling_spend_locked(ev_ts, amount, nonce_key)
+                reservation = SpendReservation(
+                    day_key=day,
+                    amount_minor=amount,
+                    nonce_key=nonce_key,
+                    event_ts=ev_ts,
+                )
 
+            out_reset = (
+                _epoch_to_iso_utc(self._rolling_spends[0][0] + pol.rolling_window_seconds)
+                if (pol.rolling_window_seconds > 0 and self._rolling_spends)
+                else reset_at_utc
+            )
             return MandateDecision(
                 allowed=True,
                 direction="BUYER_A2_C",
                 status_code=200,
                 reason="ALLOW_BUYER_MANDATE",
-                detail=f"Approved {amount} {pol.currency}; daily spent {new_spent}/{pol.max_daily_minor}",
+                detail=f"Approved {amount} {pol.currency}; spent {new_spent}/{pol.max_daily_minor}",
                 amount_minor=amount,
                 daily_spent_minor=new_spent,
                 daily_remaining_minor=max(0, pol.max_daily_minor - new_spent),
+                max_tx_minor=pol.max_tx_minor,
+                reset_at_utc=out_reset,
                 receipt_sha256=_decision_digest({
                     "dir": "BUYER_A2_C",
                     "day": day,
@@ -1105,3 +1302,220 @@ def verify_quote_lock_envelope(
             "total_price_minor": total_int,
         }),
     )
+
+
+# ─── Client-Side x402 402-Offer Pinning (v1.3.0) ─────────────────────────────
+
+
+def extract_x402_402_offers(headers: Mapping[str, Any] | None, body: bytes = b"") -> list[dict[str, Any]]:
+    """Extract normalized `(network, amount_minor, pay_to)` offers from an upstream HTTP 402 response.
+
+    Supports x402 v2 `PAYMENT-REQUIRED` / `X-PAYMENT-REQUIRED` base64/JSON headers and
+    fallback JSON response bodies containing `accepts`. Strictly enforces integer minor units.
+    """
+    doc: dict[str, Any] | None = None
+    if headers is not None:
+        raw_hdr = ""
+        for k, v in headers.items():
+            if str(k).lower() in ("payment-required", "x-payment-required") and str(v or "").strip():
+                raw_hdr = str(v).strip()
+                break
+        if raw_hdr:
+            parsed, err = parse_x402_payment_header(raw_hdr)
+            if err == "OK" and isinstance(parsed, dict):
+                doc = parsed
+
+    if doc is None and body:
+        try:
+            parsed_body = json.loads(body.decode("utf-8"))
+            if isinstance(parsed_body, dict):
+                doc = parsed_body
+        except Exception:
+            doc = None
+
+    if not isinstance(doc, dict):
+        return []
+
+    raw_accepts = doc.get("accepts")
+    candidates: list[Any]
+    if isinstance(raw_accepts, list):
+        candidates = raw_accepts
+    else:
+        candidates = [doc]
+
+    offers: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, str]] = set()
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        network = str(entry.get("network") or doc.get("network") or "").strip()
+        raw_amt = entry.get("amount", entry.get("maxAmountRequired"))
+        amt = _parse_int_amount(raw_amt)
+        pay_to = str(entry.get("payTo") or entry.get("pay_to") or "").strip().lower()
+        if not network or amt is None or not pay_to:
+            continue
+        sig = (network, amt, pay_to)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        offers.append({"network": network, "amount_minor": amt, "pay_to": pay_to})
+
+    offers.sort(key=lambda o: (o["network"], o["pay_to"], o["amount_minor"]))
+    return offers
+
+
+class OfferPinStore:
+    """Thread-safe client-side offer pin cache binding initial HTTP 402 offers to signed paid retries.
+
+    Works with 100% of third-party x402 servers that do not yet sign server-side Quote-Lock envelopes:
+    records `(resource, network, amount_minor, pay_to)` on HTTP 402 and blocks paid retries that drift
+    to a different payee/network or exceed the pinned amount.
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_sec: float = 300.0,
+        max_entries: int = 2048,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        if isinstance(ttl_sec, bool) or not isinstance(ttl_sec, (int, float)) or not math.isfinite(ttl_sec) or ttl_sec <= 0:
+            raise ValueError("ttl_sec must be a finite positive number")
+        self.ttl_sec = float(ttl_sec)
+        self._max_entries = max(16, int(max_entries))
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._pins: OrderedDict[str, tuple[float, list[dict[str, Any]], str]] = OrderedDict()
+        self._recorded_total = 0
+        self._verified_total = 0
+        self._blocked_total = 0
+
+    def record_402_offers(
+        self,
+        resource_url: str,
+        offers: list[dict[str, Any]],
+        *,
+        now: float | None = None,
+    ) -> str | None:
+        if not offers:
+            return None
+        res_key = normalize_resource_pin_key(resource_url)
+        if not res_key:
+            return None
+        ts = float(now) if now is not None else self._clock()
+        norm_offers = sorted(
+            [
+                {
+                    "network": str(o["network"]).strip(),
+                    "amount_minor": int(o["amount_minor"]),
+                    "pay_to": str(o["pay_to"]).strip().lower(),
+                }
+                for o in offers
+                if isinstance(o, dict) and _is_nonneg_int(o.get("amount_minor")) and str(o.get("network") or "").strip() and str(o.get("pay_to") or "").strip()
+            ],
+            key=lambda o: (o["network"], o["pay_to"], o["amount_minor"]),
+        )
+        if not norm_offers:
+            return None
+        pin_sha = _decision_digest({"schema": "argonmesh.offer-pin/1", "resource": res_key, "offers": norm_offers})
+        with self._lock:
+            expired = [k for k, (exp, _, _) in self._pins.items() if ts >= exp]
+            for k in expired:
+                self._pins.pop(k, None)
+            self._pins[res_key] = (ts + self.ttl_sec, norm_offers, pin_sha)
+            self._pins.move_to_end(res_key)
+            while len(self._pins) > self._max_entries:
+                self._pins.popitem(last=False)
+            self._recorded_total += 1
+        return pin_sha
+
+    def verify_paid_retry(
+        self,
+        *,
+        resource_url: str,
+        network: str,
+        pay_to: str,
+        amount_minor: int,
+        require_prior_pin: bool = False,
+        now: float | None = None,
+    ) -> MandateDecision:
+        res_key = normalize_resource_pin_key(resource_url)
+        ts = float(now) if now is not None else self._clock()
+        net_clean = str(network or "").strip()
+        payee_low = str(pay_to or "").strip().lower()
+        with self._lock:
+            entry = self._pins.get(res_key)
+            if entry is not None and ts >= entry[0]:
+                self._pins.pop(res_key, None)
+                entry = None
+            if entry is None:
+                if require_prior_pin:
+                    self._blocked_total += 1
+                    return MandateDecision(
+                        allowed=False,
+                        direction="BUYER_A2_C",
+                        status_code=403,
+                        reason="OFFER_PIN_REQUIRED",
+                        detail=f"No active pinned 402 offer found for '{res_key}' (--require-offer-pin)",
+                        amount_minor=amount_minor,
+                        retryable=False,
+                        receipt_sha256=_decision_digest({
+                            "dir": "BUYER_A2_C",
+                            "check": "OFFER_PIN",
+                            "resource": res_key,
+                            "reason": "OFFER_PIN_REQUIRED",
+                        }),
+                    )
+                return MandateDecision(
+                    allowed=True,
+                    direction="BUYER_A2_C",
+                    status_code=200,
+                    reason="ALLOW_OFFER_PIN_UNSEEN",
+                    detail=f"No prior 402 offer pinned for '{res_key}'",
+                    amount_minor=amount_minor,
+                    receipt_sha256=_decision_digest({"dir": "BUYER_A2_C", "check": "OFFER_PIN", "resource": res_key, "reason": "UNSEEN"}),
+                )
+
+            _exp, pinned_offers, pin_sha = entry
+            self._pins.move_to_end(res_key)
+            for offer in pinned_offers:
+                if offer["network"] == net_clean and offer["pay_to"] == payee_low and amount_minor <= offer["amount_minor"]:
+                    self._verified_total += 1
+                    return MandateDecision(
+                        allowed=True,
+                        direction="BUYER_A2_C",
+                        status_code=200,
+                        reason="ALLOW_OFFER_PIN_VERIFIED",
+                        detail=f"Paid retry matches pinned 402 offer ({net_clean}, {amount_minor} <= {offer['amount_minor']}, {payee_low})",
+                        amount_minor=amount_minor,
+                        receipt_sha256=pin_sha,
+                    )
+
+            self._blocked_total += 1
+            return MandateDecision(
+                allowed=False,
+                direction="BUYER_A2_C",
+                status_code=403,
+                reason="OFFER_PIN_DRIFT_DETECTED",
+                detail=(
+                    f"Paid retry ({net_clean}, amount={amount_minor}, payTo={payee_low}) "
+                    f"does not match pinned 402 offer(s) for '{res_key}'"
+                ),
+                amount_minor=amount_minor,
+                retryable=False,
+                receipt_sha256=pin_sha,
+            )
+
+    def status_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+        ts = float(now) if now is not None else self._clock()
+        with self._lock:
+            expired = [k for k, (exp, _, _) in self._pins.items() if ts >= exp]
+            for k in expired:
+                self._pins.pop(k, None)
+            return {
+                "ttl_sec": self.ttl_sec,
+                "active_pins": len(self._pins),
+                "recorded_total": self._recorded_total,
+                "verified_total": self._verified_total,
+                "blocked_total": self._blocked_total,
+            }

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "argonmesh-proxy"
-version = "1.2.0"
-description = "Zero-dependency self-hosted runtime firewall proxy for B2A2A2C, MCP & A2A agents (SSRF, tool-poisoning, Hybrid PQC, two-way x402 Mandate Firewall, Seller Circuit Breaker, Ed25519 Quote-Lock & Auto-Notary)."
+version = "1.3.0"
+description = "Zero-dependency self-hosted runtime firewall proxy for B2A2A2C, MCP & A2A agents (SSRF, tool-poisoning, Hybrid PQC, Rolling-Window x402 Mandate Firewall, Per-Agent Refusal Loop Breaker, Client-Side 402 Offer Pinning, Seller Circuit Breaker, Ed25519 Quote-Lock & Auto-Notary)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

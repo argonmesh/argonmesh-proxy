@@ -1,0 +1,26 @@
+services:
+  argonmesh-proxy:
+    image: ghcr.io/argonmesh/argonmesh-proxy:1.3.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./config/argonmesh-mandate.json:/etc/argonmesh/mandate.json:ro
+      - argonmesh_state:/var/lib/argonmesh
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--mandate-config"
+      - "/etc/argonmesh/mandate.json"
+      - "--mandate-state-db"
+      - "/var/lib/argonmesh/mandate.db"
+      - "--audit-log"
+      - "/var/lib/argonmesh/audit.jsonl"
+      - "--pin-offer"
+      - "--seller-max-rpm"
+      - "60"
+
+volumes:
+  argonmesh_state:
